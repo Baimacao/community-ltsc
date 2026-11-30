@@ -2956,10 +2956,181 @@ namespace Ink_Canvas.Helpers
             }
             catch (Exception ex) { R("OOBECACHE", false, Trim(ex.Message)); }
 
+            // --- 10. 崩溃日志分类：标签必须真的落到文件里（2026-11-30）---
+            //
+            // 为什么要有这条：P2-1 加分类时，最容易犯的错是「代码里写了参数，
+            // 但真正写盘那一行没用上」—— 编译过、日志里看不出来、功能等于没有。
+            // 而且这类改动不像 UI 有反馈，不看文件根本发现不了。
+            //
+            // 这条断言做的是真写真读：调一次 WriteCrashLog，四种分类各写一条，
+            // 再从磁盘上把文件读回来，逐条查 "[Crash]"/"[Exit]"/"[Hang]"/"[System]"
+            // 是不是真的在行首方括号里。
+            //
+            // 反向对照：如果 WriteCrashLog 还是老样子（不拼 kind），
+            // 四条读回来全都不带标签，这条必须红。
+            try
+            {
+                var appType = typeof(Ink_Canvas.App);
+                var writeCrashLog = appType.GetMethod("WriteCrashLog",
+                    System.Reflection.BindingFlags.Static |
+                    System.Reflection.BindingFlags.NonPublic |
+                    System.Reflection.BindingFlags.Public);
+                var kindEnum = appType.GetNestedType("CrashLogKind",
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+
+                if (writeCrashLog == null || kindEnum == null)
+                {
+                    R("CRASHLOG-1 分类写入入口存在", false,
+                        "!! 找不到 WriteCrashLog 或 CrashLogKind —— 分类没接上");
+                }
+                else
+                {
+                    R("CRASHLOG-1 分类写入入口存在", true,
+                        "CrashLogKind 值: " + string.Join(",", Enum.GetNames(kindEnum)));
+
+                    // 记录写之前文件长度，用来只读回本次新写的那几行。
+                    var crashDirField = appType.GetField("crashLogFile",
+                        System.Reflection.BindingFlags.Static |
+                        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+                    string crashDir = crashDirField?.GetValue(null) as string;
+                    string marker = "PROBE-CRASHLOG-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+
+                    long beforeLen = 0;
+                    string targetFile = null;
+                    if (!string.IsNullOrEmpty(crashDir))
+                    {
+                        try
+                        {
+                            if (!Directory.Exists(crashDir)) Directory.CreateDirectory(crashDir);
+                            var files = Directory.GetFiles(crashDir, "Crash_*.txt");
+                            if (files.Length > 0)
+                            {
+                                targetFile = files[0];
+                                beforeLen = new FileInfo(targetFile).Length;
+                            }
+                        }
+                        catch { }
+                    }
+
+                    // 四种分类各写一条，正文带同一个标记，方便只捞自己写的。
+                    foreach (var name in new[] { "Crash", "Exit", "Hang", "System" })
+                    {
+                        var kindVal = Enum.Parse(kindEnum, name);
+                        writeCrashLog.Invoke(null, new object[] { marker + " 分类=" + name, kindVal });
+                    }
+
+                    // 读回来核对。用 FileShare.ReadWrite：LogHelper 可能还开着写。
+                    string written = null;
+                    try
+                    {
+                        if (targetFile == null && !string.IsNullOrEmpty(crashDir))
+                        {
+                            var files = Directory.GetFiles(crashDir, "Crash_*.txt");
+                            if (files.Length > 0) targetFile = files[0];
+                        }
+                        if (targetFile != null && File.Exists(targetFile))
+                        {
+                            using (var fs = new FileStream(targetFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                            using (var sr = new StreamReader(fs))
+                            {
+                                written = sr.ReadToEnd();
+                            }
+                        }
+                    }
+                    catch (Exception ex) { Log("  [错] 读崩溃日志失败: " + Trim(ex.Message)); }
+
+                    bool fileHasAll = written != null;
+                    var missing = new List<string>();
+                    foreach (var name in new[] { "Crash", "Exit", "Hang", "System" })
+                    {
+                        if (written == null || written.IndexOf("[" + name + "] [PID:", StringComparison.Ordinal) < 0)
+                        {
+                            fileHasAll = false;
+                            missing.Add(name);
+                        }
+                    }
+
+                    R("CRASHLOG-2 四种分类真的写进了崩溃日志文件", fileHasAll,
+                        fileHasAll
+                            ? "文件=" + Path.GetFileName(targetFile) + " 四类标签齐全"
+                            : "!! 缺 " + string.Join("/", missing) + "（文件=" +
+                              (targetFile == null ? "<无崩溃日志文件>" : Path.GetFileName(targetFile)) + "）");
+
+                    // 分类必须影响主日志级别：Crash/Hang 是 Error，Exit/System 是 Event。
+                    // 这条验的是「同一条消息，分类不同，落到主日志的级别不同」。
+                    string mainLog = null;
+                    try
+                    {
+                        string logsDir = Path.Combine(App.RootPath, "Logs");
+                        string byName = Path.Combine(logsDir, "Log_" + AppLogTimestamp() + ".txt");
+                        if (File.Exists(byName)) mainLog = byName;
+                    }
+                    catch { }
+
+                    bool levelOk = false;
+                    string levelDetail;
+                    if (mainLog == null) { levelDetail = "跳过的原因：找不到本次主日志文件"; }
+                    else
+                    {
+                        string mainText = null;
+                        try
+                        {
+                            using (var fs = new FileStream(mainLog, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                            using (var sr = new StreamReader(fs)) { mainText = sr.ReadToEnd(); }
+                        }
+                        catch { }
+
+                        // 判据要能区分「真分类」和「碰巧传对了级别」。
+                        //
+                        // 第一版这里只查主日志里有没有 "[Error] ... [Crash] 标记"——
+                        // 反向对照实测：把崩溃文件里的 [{kind}] 前缀删掉，这条照样 PASS。
+                        // 因为主日志那行的 "[Crash]" 是调用时显式传进去的字符串，
+                        // 和文件里到底写没写标签毫无关系。断言没验到它声称在验的东西。
+                        //
+                        // 改成**两份文件对照同一条消息**：崩溃文件里是什么标签，
+                        // 主日志里就必须是同一个标签。文件里没标签，主日志也不该有。
+                        // 逐字字符串（@""）写正则：普通字符串里的 \[ \s 会被 C# 当成转义序列。
+                        string markerEsc = System.Text.RegularExpressions.Regex.Escape(marker);
+
+                        // 崩溃文件里这条消息前面紧挨着的标签
+                        string fileTag = null;
+                        if (written != null)
+                        {
+                            var fm = System.Text.RegularExpressions.Regex.Match(written,
+                                @"\[([A-Za-z]+)\] \[PID:\d+\] " + markerEsc + " 分类=Crash");
+                            if (fm.Success) fileTag = fm.Groups[1].Value;
+                        }
+
+                        // 主日志里同一条消息前面的标签和级别
+                        string logTag = null;
+                        string logLevel = null;
+                        if (mainText != null)
+                        {
+                            var lm = System.Text.RegularExpressions.Regex.Match(mainText,
+                                @"\[(\w+)\]\s*\[[^\]]+\]\s*\[([A-Za-z]+)\] " + markerEsc + " 分类=Crash");
+                            if (lm.Success) { logLevel = lm.Groups[1].Value; logTag = lm.Groups[2].Value; }
+                        }
+
+                        // 三条同时成立才算过：
+                        //   1. 文件里有标签，且是 Crash
+                        //   2. 主日志里有标签，且和文件里那个一致
+                        //   3. 级别是 Error（崩溃必须报错）
+                        bool tagsMatch = fileTag == "Crash" && logTag == fileTag;
+                        bool levelIsError = logLevel == "Error";
+                        levelOk = tagsMatch && levelIsError;
+                        levelDetail = "文件标签=" + (fileTag ?? "<无>")
+                                    + " 主日志标签=" + (logTag ?? "<无>")
+                                    + " 主日志级别=" + (logLevel ?? "<无>")
+                                    + " → 一致=" + tagsMatch + " 报Error=" + levelIsError;
+                    }
+
+                    R("CRASHLOG-3 分类决定主日志级别", levelOk, levelDetail);
+                }
+            }
+            catch (Exception ex) { R("CRASHLOG", false, Trim(ex.Message)); }
+
             Log("=== 冒烟自测结束: PASS=" + pass + " FAIL=" + fail + " ===");
         }
-
-// ===== LTSC 临时探针 =====
         /// <summary>
         /// PPT 全链路真机测试：起 PowerPoint、开演示文稿、进放映、翻页、退出、看能否正常关闭。
         /// 验证 L-3（订阅者 RCW 归还）与 L-8（轮询 RCW 归还）——

@@ -87,7 +87,20 @@ namespace Ink_Canvas.Helpers
         public bool IsInSlideShow => _inSlideShow;
         public bool IsSupportWPS { get; set; }
         public bool SkipAnimationsWhenNavigating { get; set; }
-        public int SlidesCount { get; private set; }
+        /// <summary>
+        /// 当前演示文稿总页数。0 表示「还不知道」，不是「有 0 页」。
+        ///
+        /// 自动属性加不了 volatile，所以保留字段 + 手工读写。
+        /// 写：Poll 线程（RefreshSlidesCount）；读：UI 线程 16 处。
+        /// 读侧拿旧值不只是显示慢一拍 —— MW_SaveOpenStrokes 用它当保存循环的上界，
+        /// 读到偏小的值会少存几页笔迹。
+        /// </summary>
+        public int SlidesCount
+        {
+            get => Volatile.Read(ref _slidesCount);
+            private set => Volatile.Write(ref _slidesCount, value);
+        }
+        int _slidesCount;
 
         /// <summary>COM Application。跨权限时恒为 null——调用方必须判空。</summary>
         public object PPTApplication => _comApplication;
@@ -123,7 +136,21 @@ namespace Ink_Canvas.Helpers
         DateTime _lastFailureLogAt = DateTime.MinValue;
 
         // ---------- 状态 ----------
-        object _comApplication;
+        //
+        // LTSC（2026-11-30）：下面这几个字段**写在一处、读在另一处**，必须 volatile。
+        //
+        // 分工是固定的：
+        //   · 写：Poll 线程（System.Timers.Timer 回调，线程池）
+        //   · 读：UI 线程（IsConnected / IsInSlideShow / SlidesCount / GetCurrentSlideNumber）
+        //
+        // 没有 volatile 时，读侧可能拿到寄存器里缓存的旧值。这里不是理论洁癖——
+        // _comApplication 一旦读到「刚被 ReleaseCom 释放、但读侧还以为有效」的引用，
+        // PPTApplication 就会把已分离的 RCW 交出去，调用方一碰就是 InvalidComObjectException。
+        //
+        // 只加在真正跨线程的字段上。SlideShowBounds 虽然也跨线程写，但全仓没有外部读点
+        // （grep 结果为 0），加了是噪声。LastFailureReason 是文本诊断，读到旧一拍的字符串
+        // 只会让日志措辞慢半拍，不影响任何判断，也不加。
+        volatile object _comApplication;
 
         /// <summary>
         /// 当前演示文稿的完整路径 —— 打开时缓存，之后不再问 COM。
@@ -147,8 +174,10 @@ namespace Ink_Canvas.Helpers
         /// <summary>释放 COM 后进入多久的冷却期。</summary>
         static readonly TimeSpan ComReleaseCooldown = TimeSpan.FromSeconds(8);
         object _comSlideShowWindow;
-        int _currentSlide = -1;
-        bool _inSlideShow;
+        /// <summary>当前放映页码。写：Poll 线程；读：UI 线程（GetCurrentSlideNumber 与导航栏）。</summary>
+        volatile int _currentSlide = -1;
+        /// <summary>是否在放映。写：Poll 线程；读：UI 线程（19 处调用点）。</summary>
+        volatile bool _inSlideShow;
         bool _pendingInShow;
         int _pendingInShowTicks;
 
@@ -1320,7 +1349,8 @@ namespace Ink_Canvas.Helpers
             SafeRelease(pres);
         }
 
-        bool _hasPresentation;
+        /// <summary>有没有活动演示文稿。写：Poll 线程与 COM 事件线程；读：UI 线程。</summary>
+        volatile bool _hasPresentation;
 
         #endregion
 

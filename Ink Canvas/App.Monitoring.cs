@@ -255,7 +255,7 @@ namespace Ink_Canvas
                     break;
             }
 
-            WriteCrashLog($"接收到系统控制信号: {eventType}");
+            WriteCrashLog($"接收到系统控制信号: {eventType}", CrashLogKind.System);
 
             // 返回true表示已处理该事件
             return false;
@@ -265,11 +265,11 @@ namespace Ink_Canvas
         private void SystemEvents_SessionEnding(object sender, SessionEndingEventArgs e)
         {
             string reason = e.Reason == SessionEndReasons.Logoff ? "用户注销" : "系统关机";
-            WriteCrashLog($"系统会话即将结束: {reason}");
+            WriteCrashLog($"系统会话即将结束: {reason}", CrashLogKind.System);
 
             if (!powerPointShutdownCleanupCompleted)
             {
-                WriteCrashLog("PowerPoint模块等待WPF会话结束事件清理");
+                WriteCrashLog("PowerPoint模块等待WPF会话结束事件清理", CrashLogKind.Exit);
             }
 
         }
@@ -289,19 +289,19 @@ namespace Ink_Canvas
                 {
                     mainWindow.UnloadPPTModuleForShutdown();
                     powerPointShutdownCleanupCompleted = true;
-                    WriteCrashLog("PowerPoint模块已在系统关机时清理");
+                    WriteCrashLog("PowerPoint模块已在系统关机时清理", CrashLogKind.Exit);
                 }
             }
             catch (Exception ex)
             {
-                WriteCrashLog($"清理资源失败: {ex.Message}");
+                WriteCrashLog($"清理资源失败: {ex.Message}", CrashLogKind.System);
             }
         }
 
         // 控制台取消事件处理
         private void Console_CancelKeyPress(object sender, ConsoleCancelEventArgs e)
         {
-            WriteCrashLog($"接收到控制台中断信号: {e.SpecialKey}");
+            WriteCrashLog($"接收到控制台中断信号: {e.SpecialKey}", CrashLogKind.System);
             e.Cancel = true; // 取消默认处理
         }
 
@@ -348,11 +348,11 @@ namespace Ink_Canvas
                 string errorMessage = exception?.ToString() ?? "未知异常";
                 lastErrorMessage = errorMessage;
 
-                WriteCrashLog($"捕获到未处理的异常: {errorMessage}");
+                WriteCrashLog($"捕获到未处理的异常: {errorMessage}", CrashLogKind.Crash);
 
                 if (e.IsTerminating)
                 {
-                    WriteCrashLog("应用程序即将终止");
+                    WriteCrashLog("应用程序即将终止", CrashLogKind.Crash);
                 }
             }
             catch (Exception ex)
@@ -361,8 +361,8 @@ namespace Ink_Canvas
                 try
                 {
                     string timeStr = (appStartTime != default(DateTime) && appStartTime != DateTime.MinValue)
-                        ? appStartTime.ToString("yyyy-MM-dd-HH-mm-ss")
-                        : DateTime.Now.ToString("yyyy-MM-dd-HH-mm-ss");
+                        ? appStartTime.ToString("yyyy-MM-dd_HH-mm-ss")
+                        : DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss");
                     File.AppendAllText(
                         Path.Combine(crashLogFile, $"Crash_{timeStr}.txt"),
                         $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] 记录未处理异常时发生错误: {ex.Message}\r\n"
@@ -378,12 +378,12 @@ namespace Ink_Canvas
             CleanupTerminationMonitoring();
             TimeSpan runDuration = DateTime.Now - appStartTime;
             string durationText = FormatTimeSpan(runDuration);
-            WriteCrashLog($"应用程序退出，运行时长: {durationText}");
+            WriteCrashLog($"应用程序退出，运行时长: {durationText}", CrashLogKind.Exit);
 
             // 如果有最后错误消息，记录到日志
             if (!string.IsNullOrEmpty(lastErrorMessage))
             {
-                WriteCrashLog($"最后错误信息: {lastErrorMessage}");
+                WriteCrashLog($"最后错误信息: {lastErrorMessage}", CrashLogKind.Crash);
             }
         }
 
@@ -535,7 +535,32 @@ namespace Ink_Canvas
         }
 
         // 记录崩溃日志
-        private static void WriteCrashLog(string message)
+        /// <summary>
+        /// 崩溃日志的分类。Crashes 目录下同一份文件里混着崩溃、正常退出、
+        /// 系统信号、看门狗重启 —— 原来只能靠正文中文去猜是哪一类。
+        /// 加上标签之后，grep 一下就知道这次是崩了还是正常关的。
+        /// </summary>
+        internal enum CrashLogKind
+        {
+            /// <summary>真异常：UI/非 UI 未处理异常。</summary>
+            Crash,
+            /// <summary>正常/受控退出：WPF 退出、用户主动退出、关机注销。</summary>
+            Exit,
+            /// <summary>看门狗判定卡死或假死后的强制重启。</summary>
+            Hang,
+            /// <summary>系统层面的干扰：控制台信号、会话结束、资源清理失败。</summary>
+            System,
+        }
+
+        /// <summary>
+        /// 写一条崩溃/退出记录。
+        /// </summary>
+        /// <param name="message">正文。</param>
+        /// <param name="kind">
+        /// 分类，写在行首的 <c>[Crash]</c>/<c>[Exit]</c>/<c>[Hang]</c>/<c>[System]</c> 方括号里。
+        /// 原来这四类混在一份文件里且没有任何标记，排查时要通读全文才能分清。
+        /// </param>
+        private static void WriteCrashLog(string message, CrashLogKind kind = CrashLogKind.Crash)
         {
             try
             {
@@ -548,8 +573,8 @@ namespace Ink_Canvas
                 }
 
                 string appStartTimeStr = (appStartTime != default(DateTime) && appStartTime != DateTime.MinValue)
-                    ? appStartTime.ToString("yyyy-MM-dd-HH-mm-ss")
-                    : DateTime.Now.ToString("yyyy-MM-dd-HH-mm-ss");
+                    ? appStartTime.ToString("yyyy-MM-dd_HH-mm-ss")
+                    : DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss");
                 string logFileName = Path.Combine(crashLogFile, $"Crash_{appStartTimeStr}.txt");
 
                 // 收集系统状态信息
@@ -565,11 +590,15 @@ namespace Ink_Canvas
                 // 写入日志
                 File.AppendAllText(
                     logFileName,
-                    $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [PID:{currentProcessId}] {message}\r\n{statusInfo}\r\n\r\n"
+                    $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [{kind}] [PID:{currentProcessId}] {message}\r\n{statusInfo}\r\n\r\n"
                 );
 
-                // 同时记录到主日志
-                LogHelper.WriteLogToFile(message, LogHelper.LogType.Error);
+                // 同时记录到主日志。分类决定了主日志里的级别：
+                // 正常退出和系统信号不是错误，不该在主日志里报 Error。
+                var logType = kind == CrashLogKind.Crash || kind == CrashLogKind.Hang
+                    ? LogHelper.LogType.Error
+                    : LogHelper.LogType.Event;
+                LogHelper.WriteLogToFile($"[{kind}] {message}", logType);
             }
             catch (Exception ex) { Ink_Canvas.Helpers.LogHelper.WriteLogToFile("未处理的异常：" + ex.Message, Ink_Canvas.Helpers.LogHelper.LogType.Warning); }
         }
@@ -681,7 +710,7 @@ namespace Ink_Canvas
 
             // 记录到崩溃日志
             lastErrorMessage = e.Exception.ToString();
-            WriteCrashLog($"UI线程未处理异常: {e.Exception}");
+            WriteCrashLog($"UI线程未处理异常: {e.Exception}", CrashLogKind.Crash);
 
             e.Handled = true;
 

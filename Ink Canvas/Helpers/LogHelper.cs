@@ -9,7 +9,9 @@ namespace Ink_Canvas.Helpers
     {
         public static string LogFile = "Log.txt";
         private static string LogsFolder = "Logs";
-        private static string AppStartTime = DateTime.Now.ToString("yyyy-MM-dd-HH-mm-ss");
+        // 日期和时间之间用下划线分开：2026-11-30_22-43-57。
+        // 原来整串都用连字符，年月日时分秒连成一片，扫日志目录时看不出哪儿是时间。
+        private static string AppStartTime = DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss");
         private static readonly long MaxLogsFolderSizeBytes = 5 * 1024 * 1024; // 5MB
         private static int _isWritingLog = 0;
 

@@ -1385,7 +1385,7 @@ namespace Ink_Canvas
                     {
                         string restartReason = $"检测到启动假死：应用启动开始{elapsedSinceStart.TotalMinutes:F2}分钟，但未收到启动完成心跳，自动重启。";
                         LogHelper.WriteLogToFile(restartReason, LogHelper.LogType.Error);
-                        WriteCrashLog(restartReason);
+                        WriteCrashLog(restartReason, CrashLogKind.Hang);
                         SyncCrashActionFromSettings();
                         if (CrashAction == CrashActionType.SilentRestart)
                         {
@@ -1433,7 +1433,7 @@ namespace Ink_Canvas
                             : $"检测到主线程无响应，即将自动重启。心跳超时 {sinceHeartbeat.TotalSeconds:F1} 秒。";
 
                         LogHelper.NewLog(restartReason);
-                        WriteCrashLog(restartReason);
+                        WriteCrashLog(restartReason, CrashLogKind.Hang);
 
                         // 卡死：无条件重启。未卡死但已超 10 秒：只有静默档重启。
                         if (hardHang || CrashAction == CrashActionType.SilentRestart)
@@ -1545,7 +1545,7 @@ namespace Ink_Canvas
             {
                 // 记录应用退出状态
                 string exitType = IsAppExitByUser ? "用户主动退出" : "应用程序退出";
-                WriteCrashLog($"{exitType}，退出代码: {e.ApplicationExitCode}");
+                WriteCrashLog($"{exitType}，退出代码: {e.ApplicationExitCode}", CrashLogKind.Exit);
 
                 // 停止性能监测并保存运行记录
                 try
