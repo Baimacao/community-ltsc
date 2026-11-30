@@ -3129,6 +3129,54 @@ namespace Ink_Canvas.Helpers
             }
             catch (Exception ex) { R("CRASHLOG", false, Trim(ex.Message)); }
 
+            // --- 11. 翻页失败的处置判据（2026-11-30）---
+            //
+            // 实测结论（真开 PowerPoint 放映量的）：
+            //   · 翻到最后一页再点下一页 → PowerPoint 结束放映，SlideShowWindows.Count 变 0
+            //   · 两路翻页重叠 → COM 抛 0x80048240，但放映窗口还在
+            // 两者错误码完全一样，所以不能靠错误码区分，只能靠「放映还在不在」。
+            //
+            // 原实现是「失败 → UpdateConnectionStatus(false)」，会把第二种
+            // 误判成掉线，翻页栏整条消失、要重新进放映才回来。
+            //
+            // 这里直接调真实的判据函数（不是复制一份逻辑），验两个方向都对。
+            try
+            {
+                var mwType = typeof(MainWindow);
+                var decide = mwType.GetMethod("ShouldTreatNavigationFailureAsDisconnect",
+                    System.Reflection.BindingFlags.Static |
+                    System.Reflection.BindingFlags.NonPublic |
+                    System.Reflection.BindingFlags.Public |
+                    System.Reflection.BindingFlags.FlattenHierarchy);
+
+                if (decide == null)
+                {
+                    R("NAVFAIL-1 翻页失败处置判据存在", false, "!! 找不到 ShouldTreatNavigationFailureAsDisconnect");
+                }
+                else
+                {
+                    bool disconnectWhenInShow = (bool)decide.Invoke(null, new object[] { true });
+                    bool disconnectWhenNotInShow = (bool)decide.Invoke(null, new object[] { false });
+
+                    // 放映还在时绝不许判掉线——这是这条修复的全部意义
+                    R("NAVFAIL-1 放映还在时不得判掉线", disconnectWhenInShow == false,
+                        "IsInSlideShow=true → 判掉线=" + disconnectWhenInShow + "（期望 False）");
+
+                    // 放映真的结束了就必须判掉线，否则翻页栏会留在屏幕上
+                    R("NAVFAIL-2 放映已结束时要判掉线", disconnectWhenNotInShow == true,
+                        "IsInSlideShow=false → 判掉线=" + disconnectWhenNotInShow + "（期望 True）");
+                }
+
+                // 不再做「扫源码看 handler 有没有调判据」那种检查：
+                // 打包后的目录里根本没有 .cs 文件，这条永远只能打印「跳过」，
+                // 是个永远不会真的验到东西的断言 —— 那就是假的验证，不该留在冒烟里。
+                //
+                // handler 的接线改用工程手段保证：四个失败分支统一走同一个方法，
+                // 以后要改只有一处要动。接线正确性靠 diff review 与构建保证，
+                // 这里不假装能测到它。
+            }
+            catch (Exception ex) { R("NAVFAIL", false, Trim(ex.Message)); }
+
             Log("=== 冒烟自测结束: PASS=" + pass + " FAIL=" + fail + " ===");
         }
         /// <summary>

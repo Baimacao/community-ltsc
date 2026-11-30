@@ -1616,6 +1616,63 @@ namespace Ink_Canvas
         private const int _pptNavStaleMs = 1500;
 
         /// <summary>
+        /// 翻页失败之后，该不该把 PPT 判成掉线（= 隐藏翻页栏、退出发放模式）。
+        ///
+        /// LTSC（2026-11-30）：原来两处 handler 里都是「失败 → 直接
+        /// UpdateConnectionStatus(false)」，等于把「这一次没翻成」当成「已经断了」。
+        ///
+        /// 实测下来失败有好几种，性质完全不同：
+        ///
+        ///   · 翻到最后一页再点下一页 → PowerPoint 结束放映、窗口关闭
+        ///     → 此时确实该判掉线（实测 SlideShowWindows.Count = 0）
+        ///   · 两路翻页重叠（防抖超时接管后）→ COM 抛 0x80048240，
+        ///     但放映窗口还在、下一页照样能翻
+        ///     → 误判掉线会让整条翻页栏消失，要重新进放映才回来
+        ///
+        /// 区分这两者不靠错误码（都是 0x80048240），靠「放映还在不在」。
+        /// 所以判据是 IsInSlideShow，不是「翻页有没有成功」。
+        /// </summary>
+        /// <param name="isInSlideShow">失败之后 PptBridge 报的放映状态。</param>
+        /// <returns>true = 真的掉线了，可以隐藏界面；false = 放映还活着，只记日志。</returns>
+        internal static bool ShouldTreatNavigationFailureAsDisconnect(bool isInSlideShow)
+        {
+            // 放映还在 → 只是一次翻页没成，绝不是断开。
+            return !isInSlideShow;
+        }
+
+        /// <summary>
+        /// 一次翻页没成功之后要做的全部处置。四个失败分支（上一页/下一页 ×
+        /// 失败/异常）都只调这一个方法，以后要改只有一处。
+        /// </summary>
+        /// <param name="direction">「上一页」或「下一页」，只用于日志。</param>
+        /// <param name="isFaulted">是不是走了异常分支（t.IsFaulted）。</param>
+        /// <param name="fault">异常分支的异常，可为 null。</param>
+        private void HandleNavigationFailure(string direction, bool isFaulted, Exception fault)
+        {
+            // 必须先读状态再判：IsInSlideShow 由 PptBridge 的轮询维护，
+            // 这里读到的就是「这次翻页失败的那一刻，放映还在不在」。
+            bool inShow = _pptManager?.IsInSlideShow == true;
+
+            if (isFaulted)
+            {
+                // 异常比「翻页返回 false」更可疑，按 Error 记。
+                LogHelper.WriteLogToFile(
+                    $"PPT{direction}任务异常（放映中={inShow}）: {fault?.GetBaseException()}",
+                    LogHelper.LogType.Error);
+            }
+            else
+            {
+                // 放映中还失败 = 值得看一眼（并发重叠之类）；放映已结束 = 正常，别报 Warning。
+                LogHelper.WriteLogToFile(
+                    $"切换到{direction}失败（放映中={inShow}）",
+                    inShow ? LogHelper.LogType.Warning : LogHelper.LogType.Event);
+            }
+
+            if (ShouldTreatNavigationFailureAsDisconnect(inShow))
+                _pptUIManager?.UpdateConnectionStatus(false);
+        }
+
+        /// <summary>
         /// 处理“上一页”按钮的点击操作：在满足自动保存条件时保存当前幻灯片截图并尝试切换到上一张幻灯片；在切换失败或发生异常时记录日志并更新连接状态。
         /// </summary>
         /// <param name="sender">事件的来源对象（通常是触发按钮）。</param>
@@ -1641,15 +1698,14 @@ namespace Ink_Canvas
                 ExitPPTNavigation();
                 Application.Current.Dispatcher.BeginInvoke(new Action(() =>
                 {
-                    if (t.IsFaulted) { _pptUIManager?.UpdateConnectionStatus(false); return; }
+                    if (t.IsFaulted) { HandleNavigationFailure("上一页", true, t.Exception); return; }
                     if (t.Result)
                     {
                         if (Settings.PowerPointSettings.SkipAnimationsWhenGoNext) ExceptionHandler.TryExecute(() => this.Activate(), "激活主窗口失败（PPT 上一页时）");
                     }
                     else
                     {
-                        LogHelper.WriteLogToFile("切换到上一页失败", LogHelper.LogType.Warning);
-                        _pptUIManager?.UpdateConnectionStatus(false);
+                        HandleNavigationFailure("上一页", false, null);
                     }
                 }));
             });
@@ -1682,15 +1738,14 @@ namespace Ink_Canvas
                 ExitPPTNavigation();
                 Application.Current.Dispatcher.BeginInvoke(new Action(() =>
                 {
-                    if (t.IsFaulted) { _pptUIManager?.UpdateConnectionStatus(false); return; }
+                    if (t.IsFaulted) { HandleNavigationFailure("下一页", true, t.Exception); return; }
                     if (t.Result)
                     {
                         if (Settings.PowerPointSettings.SkipAnimationsWhenGoNext) ExceptionHandler.TryExecute(() => this.Activate(), "激活主窗口失败（PPT 下一页时）");
                     }
                     else
                     {
-                        LogHelper.WriteLogToFile("切换到下一页失败", LogHelper.LogType.Warning);
-                        _pptUIManager?.UpdateConnectionStatus(false);
+                        HandleNavigationFailure("下一页", false, null);
                     }
                 }));
             });
