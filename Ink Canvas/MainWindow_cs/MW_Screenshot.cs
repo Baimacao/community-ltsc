@@ -80,19 +80,31 @@ namespace Ink_Canvas
                 {
                     if (bitmapToSave != null)
                     {
-                        var directory = Path.GetDirectoryName(path);
-                        if (!Directory.Exists(directory))
-                            Directory.CreateDirectory(directory);
-                        bitmapToSave.Save(path, ImageFormat.Png);
-                        bitmapToSave.Dispose();
+                        // 原子写：不再直接 bitmap.Save(path)，见 WriteFileAtomically。
+                        // 注意 bitmap 要在 Save 里用，Dispose 必须放到 finally，
+                        // 否则写失败时这张位图就漏了（原来 catch 里也有一次 Dispose，
+                        // 但正常路径失败会走到两处都调，逻辑绕）。
+                        try
+                        {
+                            WriteFileAtomically(path, tmp => bitmapToSave.Save(tmp, ImageFormat.Png));
+                        }
+                        finally
+                        {
+                            bitmapToSave.Dispose();
+                        }
                     }
 
                     if (strokesToSave != null && !string.IsNullOrEmpty(strokeSavePath))
                     {
-                        using (var fs = new FileStream(strokeSavePath, FileMode.Create))
+                        // 同一条链上的笔迹文件：原来是 FileMode.Create 直接截断再写，
+                        // 中途失败会留下 0 字节的 .icstk，下次读取直接报错。
+                        WriteFileAtomically(strokeSavePath, tmp =>
                         {
-                            strokesToSave.Save(fs);
-                        }
+                            using (var fs = new FileStream(tmp, FileMode.Create))
+                            {
+                                strokesToSave.Save(fs);
+                            }
+                        });
                     }
 
                     if (!hideNotification && !string.IsNullOrEmpty(path))
@@ -107,6 +119,50 @@ namespace Ink_Canvas
                     bitmapToSave?.Dispose();
                 }
             });
+        }
+
+        /// <summary>
+        /// 把 PNG 原子地写到磁盘：先写同目录下的 .tmp，成功后再整体替换。
+        ///
+        /// LTSC（2026-11-30）：原来直接 bitmap.Save(path) —— GDI+ 会先按需要
+        /// 截断目标文件再往里写。写到一半失败（磁盘满、进程被结束、杀毒软件
+        /// 正在扫描同一个文件）就留下一个半截的 png：
+        ///   · 大小不为 0，看起来像存成功了
+        ///   · 实际打不开，而且它会占用那个文件名，下一次同名保存直接撞上
+        ///
+        /// 老师说「截图存坏了」时，坏的就是这种文件 —— 从名字和大小都看不出来。
+        ///
+        /// 为什么用 File.Move(tmp, dest, true) 而不是 File.Replace：
+        /// Replace 要求目标**已经存在**，且会牵扯备份文件；Move 的覆盖重载
+        /// 走的是 MoveFileEx(MOVEFILE_REPLACE_EXISTING)，同卷上同样是原子的，
+        /// 而且目标存在与不存在两种情况都能处理。
+        /// </summary>
+        /// <param name="save">真正写文件的动作，参数是临时文件路径。</param>
+        /// <param name="destination">最终路径。</param>
+        private static void WriteFileAtomically(string destination, Action<string> save)
+        {
+            if (string.IsNullOrEmpty(destination)) throw new ArgumentNullException(nameof(destination));
+            if (save == null) throw new ArgumentNullException(nameof(save));
+
+            // 临时文件必须和目标在同一个目录：跨卷 Move 不是原子的，还会变成复制。
+            string directory = Path.GetDirectoryName(destination);
+            if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
+                Directory.CreateDirectory(directory);
+
+            // 加 Guid 后缀：同一个路径被并发保存两次时，临时文件名不能撞。
+            string tmp = destination + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
+
+            try
+            {
+                save(tmp);
+                File.Move(tmp, destination, true);
+            }
+            catch
+            {
+                // 失败就把半成品清掉。清不掉也不能盖住原来的异常。
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                throw;
+            }
         }
 
         /// <summary>
@@ -245,13 +301,7 @@ namespace Ink_Canvas
                             }
                         }
 
-                        var directory = Path.GetDirectoryName(desktopPath);
-                        if (!Directory.Exists(directory))
-                        {
-                            Directory.CreateDirectory(directory);
-                        }
-
-                        finalBitmap.Save(desktopPath, ImageFormat.Png);
+                        WriteFileAtomically(desktopPath, tmp => finalBitmap.Save(tmp, ImageFormat.Png));
                         ShowNotification(string.Format(Properties.MainWindowStrings.Main_Screenshot_SaveSuccess, desktopPath));
                     }
                     finally
@@ -402,15 +452,9 @@ namespace Ink_Canvas
 
                 memoryGraphics.CopyFromScreen(rc.X, rc.Y, 0, 0, rc.Size, CopyPixelOperation.SourceCopy);
 
-                // 确保目录存在
-                var directory = Path.GetDirectoryName(savePath);
-                if (!Directory.Exists(directory))
-                {
-                    Directory.CreateDirectory(directory);
-                }
-
-                // 使用PNG格式保存，确保透明度信息不丢失
-                bitmap.Save(savePath, ImageFormat.Png);
+                // 使用PNG格式保存，确保透明度信息不丢失。
+                // 原子写：写一半失败不会留下半截 png 占着文件名。
+                WriteFileAtomically(savePath, tmp => bitmap.Save(tmp, ImageFormat.Png));
             }
 
             if (!isHideNotification)

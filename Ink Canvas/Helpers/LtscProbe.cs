@@ -2995,6 +2995,12 @@ namespace Ink_Canvas.Helpers
                     string crashDir = crashDirField?.GetValue(null) as string;
                     string marker = "PROBE-CRASHLOG-" + Guid.NewGuid().ToString("N").Substring(0, 8);
 
+                    // 取**最新**那个崩溃日志，不能取 files[0]。
+                    //
+                    // 2026-11-30 实测踩到：Directory.GetFiles 的返回顺序没有保证，
+                    // 目录里留着上一次运行的 Crash_*.txt 时，files[0] 可能挑到旧文件，
+                    // 于是按本次 marker 去旧文件里找必然找不到 → 断言假红。
+                    // 那次是因为命令行里只清了 Logs 没清 Crashes，但断言本身也不该这么脆。
                     long beforeLen = 0;
                     string targetFile = null;
                     if (!string.IsNullOrEmpty(crashDir))
@@ -3002,12 +3008,10 @@ namespace Ink_Canvas.Helpers
                         try
                         {
                             if (!Directory.Exists(crashDir)) Directory.CreateDirectory(crashDir);
-                            var files = Directory.GetFiles(crashDir, "Crash_*.txt");
-                            if (files.Length > 0)
-                            {
-                                targetFile = files[0];
-                                beforeLen = new FileInfo(targetFile).Length;
-                            }
+                            targetFile = Directory.GetFiles(crashDir, "Crash_*.txt")
+                                .OrderByDescending(f => new FileInfo(f).LastWriteTimeUtc)
+                                .FirstOrDefault();
+                            if (targetFile != null) beforeLen = new FileInfo(targetFile).Length;
                         }
                         catch { }
                     }
@@ -3025,8 +3029,9 @@ namespace Ink_Canvas.Helpers
                     {
                         if (targetFile == null && !string.IsNullOrEmpty(crashDir))
                         {
-                            var files = Directory.GetFiles(crashDir, "Crash_*.txt");
-                            if (files.Length > 0) targetFile = files[0];
+                            targetFile = Directory.GetFiles(crashDir, "Crash_*.txt")
+                                .OrderByDescending(f => new FileInfo(f).LastWriteTimeUtc)
+                                .FirstOrDefault();
                         }
                         if (targetFile != null && File.Exists(targetFile))
                         {
@@ -3176,6 +3181,262 @@ namespace Ink_Canvas.Helpers
                 // 这里不假装能测到它。
             }
             catch (Exception ex) { R("NAVFAIL", false, Trim(ex.Message)); }
+
+            // --- 12. 截图/笔迹原子写（2026-11-30）---
+            //
+            // 原实现直接 bitmap.Save(path) / FileMode.Create —— 会先截断目标文件再写。
+            // 中途失败就留下半截文件，从名字和大小都看不出来是坏的。
+            //
+            // 这条断言验的是 WriteFileAtomically 本身，用真文件真读回：
+            //   1. 写成功 → 目标存在、内容正确、目录里不留 .tmp
+            //   2. 写失败 → 目标文件保持原样（不被截断）、也不留 .tmp
+            //
+            // 第 2 条是关键：老实现失败后目标会变成 0 字节或半截，
+            // 光验「写成功能用」是验不到这个 bug 的。
+            try
+            {
+                var mwType2 = typeof(MainWindow);
+                var writeAtomic = mwType2.GetMethod("WriteFileAtomically",
+                    System.Reflection.BindingFlags.Static |
+                    System.Reflection.BindingFlags.NonPublic |
+                    System.Reflection.BindingFlags.Public |
+                    System.Reflection.BindingFlags.FlattenHierarchy);
+
+                if (writeAtomic == null)
+                {
+                    R("ATOMIC-1 原子写入口存在", false, "!! 找不到 WriteFileAtomically");
+                }
+                else
+                {
+                    R("ATOMIC-1 原子写入口存在", true, "签名=" + writeAtomic.ToString());
+
+                    string dir = Path.Combine(Path.GetTempPath(), "icc-atomic-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                    try
+                    {
+                        Directory.CreateDirectory(dir);
+                        string target = Path.Combine(dir, "probe.png");
+                        var writeAction = new Action<string>(tmp => File.WriteAllText(tmp, "NEW-CONTENT"));
+
+                        // ---- 情形 1：目标不存在 ----
+                        writeAtomic.Invoke(null, new object[] { target, writeAction });
+                        bool created = File.Exists(target) && File.ReadAllText(target) == "NEW-CONTENT";
+
+                        // ---- 情形 2：目标已存在，覆盖 ----
+                        File.WriteAllText(target, "OLD-CONTENT");
+                        var writeAction2 = new Action<string>(tmp => File.WriteAllText(tmp, "SECOND"));
+                        writeAtomic.Invoke(null, new object[] { target, writeAction2 });
+                        bool overwritten = File.ReadAllText(target) == "SECOND";
+
+                        // ---- 情形 3：写一半失败，目标必须保持原样 ----
+                        File.WriteAllText(target, "MUST-SURVIVE");
+                        var boom = new Action<string>(tmp =>
+                        {
+                            File.WriteAllText(tmp, "PARTIAL");
+                            throw new IOException("模拟写入中途失败");
+                        });
+                        bool threw = false;
+                        try { writeAtomic.Invoke(null, new object[] { target, boom }); }
+                        catch { threw = true; }
+
+                        string after = File.Exists(target) ? File.ReadAllText(target) : "<文件没了>";
+                        bool survivedIntact = after == "MUST-SURVIVE";
+
+                        // ---- 三种情形之后都不许留下 .tmp ----
+                        var leftovers = Directory.GetFiles(dir, "*.tmp");
+
+                        R("ATOMIC-2 新建与覆盖都正确", created && overwritten,
+                            "新建=" + created + " 覆盖=" + overwritten);
+
+                        // 这是整条修复的核心：老实现这一条必红（目标会变成 PARTIAL 或 0 字节）
+                        R("ATOMIC-3 写入失败时目标文件不被破坏", threw && survivedIntact,
+                            "抛异常=" + threw + " 目标内容=" + after + "（期望 MUST-SURVIVE）");
+
+                        R("ATOMIC-4 任何情况都不残留 .tmp", leftovers.Length == 0,
+                            leftovers.Length == 0 ? "无残留" : "!! 残留 " + leftovers.Length + " 个: " + string.Join(",", leftovers.Select(Path.GetFileName)));
+                    }
+                    finally
+                    {
+                        try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { }
+                    }
+                }
+            }
+            catch (Exception ex) { R("ATOMIC", false, Trim(ex.Message)); }
+
+            // --- 13. 图片选择框的触摸支持（2026-11-30）---
+            //
+            // 原来这个控件的 6 个交互点全是鼠标事件，grep Touch|Stylus 为 0。
+            // 后果：触摸屏上插入的图片不能缩放、不能旋转、不能拖动。
+            //
+            // 这里用反射验三件事，都不需要真的接一块触摸屏：
+            //   1. XAML 里 5 个 28×28 命中区都实例化出来了（字段存在）
+            //   2. 控件类型声明了触摸相关的处理（有 TouchDown/TouchMove 订阅能力）
+            //   3. 命中区尺寸 ≥ 28 —— 12px 的圆点手指点不中
+            try
+            {
+                var overlayType = typeof(Ink_Canvas.Controls.ImageSelectionOverlay);
+                var inst = Activator.CreateInstance(overlayType);
+                var flags = System.Reflection.BindingFlags.Instance |
+                            System.Reflection.BindingFlags.NonPublic |
+                            System.Reflection.BindingFlags.Public;
+
+                // ---- 1. 命中区字段 ----
+                var hitNames = new[] { "TopLeftHit", "TopRightHit", "BottomLeftHit", "BottomRightHit", "RotationHit" };
+                var missingHits = new List<string>();
+                var smallHits = new List<string>();
+                foreach (var name in hitNames)
+                {
+                    var field = overlayType.GetField(name, flags);
+                    var el = field?.GetValue(inst) as System.Windows.FrameworkElement;
+                    if (el == null) { missingHits.Add(name); continue; }
+                    if (el.Width < 28 || el.Height < 28)
+                        smallHits.Add(name + "=" + el.Width + "x" + el.Height);
+                }
+
+                R("TOUCH-1 五个 28×28 触摸命中区都在",
+                    missingHits.Count == 0 && smallHits.Count == 0,
+                    missingHits.Count > 0
+                        ? "!! 缺字段: " + string.Join(",", missingHits)
+                        : smallHits.Count > 0
+                            ? "!! 命中区太小: " + string.Join(",", smallHits)
+                            : "5 个命中区全部 ≥28px");
+
+                // ---- 2. 触摸事件**真的接在元素上** ----
+                //
+                // 这一条换了三次做法，前两次都是坏尺子，记下来免得再走：
+                //
+                //   第一版：查 9 个触摸处理方法存不存在。
+                //     → 把构造函数里那 9 行 += 全删掉，方法还在，照样绿。验的是"写了方法"。
+                //   第二版：反射读 WPF 的 EventHandlersStore 数处理者个数。
+                //     → 校准样本（造个元素手工挂 2 个 TouchDown）报 0，尺子本身坏。
+                //       幸好加了校准这一步，否则会拿它去判产品代码"没接上"。
+                //
+                //   第三版（现在）：读构造函数编译后的 **IL**，看它有没有真的 call 到
+                //     那些触摸方法。IL 里出现 = 代码里真的写了 += ；删掉那行 IL 就没了。
+                //
+                // 仍要说清边界：这证明的是「构造函数把触摸方法接上了」，
+                // 不能证明「手指按下去真的会走这条路」—— 那要真触摸屏，
+                // 明天上机验。这里不假装验到了。
+                var ctor = overlayType.GetConstructor(Type.EmptyTypes);
+                var touchMethodNames = new[]
+                {
+                    "BeginResizeTouch", "ResizeTouchMove", "EndResizeTouch",
+                    "BeginRotateTouch", "RotateTouchMove", "EndRotateTouch",
+                    "BeginMoveTouch", "MoveTouchMove", "EndMoveTouch"
+                };
+
+                var referenced = new List<string>();
+                var notReferenced = new List<string>();
+                try
+                {
+                    // 要扫的不只是构造函数本身。
+                    //
+                    // TopLeftHit.TouchDown += (s, e) => BeginResizeTouch(...) 这种写法，
+                    // 编译器会把 lambda 体编成一个独立方法（形如 .ctor 开头的编译器生成方法），
+                    // 构造函数里只剩 newobj 造委托。所以只扫 ctor 的 IL 会一条都找不到 ——
+                    // 第一次跑就是这么误报的。
+                    //
+                    // 正确做法：扫 ctor + 所有名字以 <.ctor> 开头的编译器生成方法。
+                    var module = overlayType.Module;
+                    var seenMethods = new HashSet<string>();
+
+                    var toScan = new List<System.Reflection.MethodBase>();
+                    if (ctor != null) toScan.Add(ctor);
+                    foreach (var m in overlayType.GetMethods(flags))
+                    {
+                        if (m.Name.StartsWith("<.ctor>", StringComparison.Ordinal)) toScan.Add(m);
+                    }
+
+                    foreach (var mb in toScan)
+                    {
+                        byte[] il = null;
+                        try { il = mb.GetMethodBody()?.GetILAsByteArray(); } catch { }
+                        if (il == null) continue;
+
+                        for (int i = 0; i + 4 < il.Length; i++)
+                        {
+                            int token;
+                            if (il[i] == 0x28 || il[i] == 0x6F)
+                            {
+                                // call / callvirt —— 直接调用（lambda 体里那种）
+                                token = BitConverter.ToInt32(il, i + 1);
+                            }
+                            else if (il[i] == 0xFE && i + 1 < il.Length && il[i + 1] == 0x06)
+                            {
+                                // ldftn —— 双字节操作码，取方法指针。
+                                // == ResizeTouchMove; 这种「方法组」写法就是它；
+                                // 只认 call/callvirt 会漏掉一大半订阅。
+                                token = BitConverter.ToInt32(il, i + 2);
+                            }
+                            else continue;
+
+                            try
+                            {
+                                var mi = module.ResolveMethod(token) as System.Reflection.MethodInfo;
+                                if (mi != null) seenMethods.Add(mi.Name);
+                            }
+                            catch { }
+                        }
+                    }
+
+                    foreach (var m in touchMethodNames)
+                    {
+                        if (seenMethods.Contains(m)) referenced.Add(m);
+                        else notReferenced.Add(m);
+                    }
+                }
+                catch (Exception exIl)
+                {
+                    notReferenced.AddRange(touchMethodNames);
+                    Log("  [错] 读 IL 失败: " + Trim(exIl.Message));
+                }
+
+                R("TOUCH-2 构造函数真的接上了触摸方法",
+                    notReferenced.Count == 0,
+                    notReferenced.Count == 0
+                        ? "IL 里 call 到全部 " + referenced.Count + " 个触摸方法"
+                        : "!! IL 里没引用: " + string.Join(",", notReferenced)
+                          + "（方法写了但构造函数没接 → 手指按下去不会有反应）");
+
+                // ---- 3. 触摸/鼠标互斥 ----
+                // 直接验那个标记位能不能挡住鼠标路径：反射设 _touchActive=true，
+                // 然后调 EndInteractionCore 之后必须复位成 false。
+                // 更关键的是：触摸开始时 BeginInteraction 只允许一条腿，
+                // 这里验「已经在 resize 时再 begin move 会被挡」。
+                var touchActiveField = overlayType.GetField("_touchActive", flags);
+                var isResizingField = overlayType.GetField("_isResizing", flags);
+
+                if (touchActiveField == null || isResizingField == null)
+                {
+                    R("TOUCH-3 触摸/鼠标互斥标记存在", false,
+                        "!! 找不到 _touchActive 或 _isResizing");
+                }
+                else
+                {
+                    // 先置成 resize 进行中，再试 BeginInteraction(Move) —— 必须被挡
+                    isResizingField.SetValue(inst, true);
+                    var beginInteraction = overlayType.GetMethod("BeginInteraction", flags);
+                    var kindEnum = overlayType.GetNestedType("ImageInteractionKind", flags);
+                    if (beginInteraction == null || kindEnum == null)
+                    {
+                        R("TOUCH-3 触摸/鼠标互斥标记存在", false, "!! 找不到 BeginInteraction / ImageInteractionKind");
+                    }
+                    else
+                    {
+                        beginInteraction.Invoke(inst, new object[] { Enum.Parse(kindEnum, "Move"), new Point(0, 0) });
+                        var isMovingField = overlayType.GetField("_isMoving", flags);
+                        bool moveBlocked = (bool)isMovingField.GetValue(inst) == false;
+
+                        R("TOUCH-3 一次只允许一种交互在跑", moveBlocked,
+                            moveBlocked ? "resize 进行中时 move 被正确挡下" : "!! 两条腿同时跑了起来 —— 触摸屏上会抖");
+
+                        // 复位，别把状态留在脏的地方
+                        isResizingField.SetValue(inst, false);
+                        isMovingField.SetValue(inst, false);
+                        touchActiveField.SetValue(inst, false);
+                    }
+                }
+            }
+            catch (Exception ex) { R("TOUCH", false, Trim(ex.Message)); }
 
             Log("=== 冒烟自测结束: PASS=" + pass + " FAIL=" + fail + " ===");
         }

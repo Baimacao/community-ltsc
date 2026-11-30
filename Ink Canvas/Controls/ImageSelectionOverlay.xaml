@@ -56,5 +56,40 @@
                  Stroke="#22D3A9"
                  StrokeThickness="1.5"
                  Cursor="SizeNWSE" />
+
+        <!--
+          触摸命中区（LTSC 2026-11-30）
+
+          可见的圆点只有 12px、旋转手柄 14px。鼠标能点中，手指点不中 ——
+          成年人指尖接触面大约 9mm（约 34px @96DPI），触摸屏上这就是
+          「怎么点都没反应」。所以每个手柄上面盖一个 28×28 的透明圆，
+          事件挂在这层上，可见图形只负责显示。
+
+          为什么透明圆要放在可见圆**之后**：Canvas 里后声明的画在上层，
+          透明圆在上面才吃得到命中测试；放在下面会被 12px 的可见圆挡住，
+          手指点在可见圆外面一点仍然落空。
+
+          Fill="Transparent" 是必须的 —— Fill="{x:Null}" 不参与命中测试。
+        -->
+        <Ellipse x:Name="TopLeftHit"
+                 Width="28" Height="28"
+                 Fill="Transparent"
+                 Cursor="SizeNWSE" />
+        <Ellipse x:Name="TopRightHit"
+                 Width="28" Height="28"
+                 Fill="Transparent"
+                 Cursor="SizeNESW" />
+        <Ellipse x:Name="BottomLeftHit"
+                 Width="28" Height="28"
+                 Fill="Transparent"
+                 Cursor="SizeNESW" />
+        <Ellipse x:Name="BottomRightHit"
+                 Width="28" Height="28"
+                 Fill="Transparent"
+                 Cursor="SizeNWSE" />
+        <Ellipse x:Name="RotationHit"
+                 Width="28" Height="28"
+                 Fill="Transparent"
+                 Cursor="Hand" />
     </Canvas>
 </UserControl>

@@ -61,6 +61,117 @@ namespace Ink_Canvas
         public static string[] StartArgs;
         public static string RootPath = AppDomain.CurrentDomain.SetupInformation.ApplicationBase;
 
+        /// <summary>
+        /// 清理上一次运行被强杀/崩溃后残留在通知区域的幽灵图标。
+        ///
+        /// LTSC（2026-11-30）：ICC 被任务管理器结束、或者崩溃退出时，
+        /// 托盘图标不会走 NIM_DELETE，于是留在通知区域里 —— 鼠标划过才消失。
+        /// 反复几次就能攒出一排点不掉的废图标。
+        ///
+        /// **不改变图标身份**。上游 385b83da 先把 Id 换成固定 GUID，
+        /// 随即在 dd303efb 里自己撤回：换 GUID 会让 Windows 当成一个新图标，
+        /// 丢掉用户记住的「显示还是折叠」「排在哪个位置」，表现就是图标被塞进溢出区。
+        /// 所以这里沿用 H.NotifyIcon 默认的「exe 路径哈希」GUID，只按同一个 Id 删残留。
+        ///
+        /// 调用时机必须在 ForceCreate **之前**，否则会把自己刚注册的图标删掉。
+        /// </summary>
+        private static void CleanupStaleTrayIcon()
+        {
+            try
+            {
+                bool deleted = TryDeleteTrayIconById(H.NotifyIcon.Core.TrayIcon.CreateUniqueGuidForProcessPath());
+                // 删到 = 上次确实留了残留（异常退出过）；删不到是正常情况，不记日志免得每次启动都刷。
+                if (deleted)
+                {
+                    LogHelper.WriteLogToFile("已清理上次运行残留的托盘图标", LogHelper.LogType.Event);
+                }
+            }
+            catch (Exception ex)
+            {
+                LogHelper.WriteLogToFile($"清理残留托盘图标失败: {ex.Message}", LogHelper.LogType.Warning);
+            }
+        }
+
+        // 与 NOTIFYICONDATAW 布局一致；用 IntPtr 代替 HWND/HICON，x86/x64 都能得到正确大小。
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct TrayNotifyIconData
+        {
+            public uint cbSize;
+            public IntPtr hWnd;
+            public uint uID;
+            public uint uFlags;
+            public uint uCallbackMessage;
+            public IntPtr hIcon;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+            public string szTip;
+            public uint dwState;
+            public uint dwStateMask;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
+            public string szInfo;
+            public uint uVersion;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
+            public string szInfoTitle;
+            public uint dwInfoFlags;
+            public Guid guidItem;
+            public IntPtr hBalloonIcon;
+        }
+
+        private const uint NIM_DELETE = 0x00000002;
+        private const uint NIF_GUID = 0x00000020;
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool Shell_NotifyIcon(uint dwMessage, ref TrayNotifyIconData lpData);
+
+        /// <summary>
+        /// 按 GUID 删除通知区域图标。以 NIF_GUID 注册的图标可以在任意进程中删除；
+        /// 图标不存在时返回 false，无副作用。
+        /// </summary>
+        internal static bool TryDeleteTrayIconById(Guid id)
+        {
+            try
+            {
+                var data = new TrayNotifyIconData
+                {
+                    cbSize = (uint)Marshal.SizeOf(typeof(TrayNotifyIconData)),
+                    uFlags = NIF_GUID,
+                    guidItem = id,
+                    szTip = string.Empty,
+                    szInfo = string.Empty,
+                    szInfoTitle = string.Empty
+                };
+                return Shell_NotifyIcon(NIM_DELETE, ref data);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 释放托盘图标。TaskbarIcon 只有显式 Dispose 才会向 Shell 发 NIM_DELETE，
+        /// 否则进程退出后图标残留在通知区域，鼠标划过才消失。
+        /// 正常退出（App_Exit）与不经过 Application.Exit 的强制退出路径共用。
+        /// </summary>
+        internal static void DisposeTrayIconSafely()
+        {
+            try
+            {
+                if (Current is App app && app._taskbar != null)
+                {
+                    app._taskbar.Dispose();
+                    app._taskbar = null;
+                }
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    LogHelper.WriteLogToFile($"释放托盘图标失败: {ex.Message}", LogHelper.LogType.Warning);
+                }
+                catch { }
+            }
+        }
+
         // 新增：标记是否通过--board参数启动
         public static bool StartWithBoardMode = false;
         // 新增：标记是否通过--show参数启动
@@ -676,6 +787,8 @@ namespace Ink_Canvas
                 LogHelper.WriteLogToFile("App | 特殊模式等待完成，继续启动");
             }
 
+            // 必须在托盘图标注册（ForceCreate）之前清理，否则会把自己刚注册的图标删掉。
+            CleanupStaleTrayIcon();
             _taskbar = (TaskbarIcon)FindResource("TaskbarTrayIcon");
 
             StartArgs = e.Args;
@@ -1514,6 +1627,10 @@ namespace Ink_Canvas
         private void App_Exit(object sender, ExitEventArgs e)
         {
             isAppExiting = true;
+
+            // 托盘图标必须显式 Dispose 才会发 NIM_DELETE，否则正常退出也会留下幽灵图标。
+            // 放在最前面：后面的清理链任何一环卡住，图标也已经收掉了。
+            DisposeTrayIconSafely();
 
             try { heartbeatTimer?.Stop(); } catch { }
             try { watchdogTimer?.Change(Timeout.Infinite, Timeout.Infinite); watchdogTimer?.Dispose(); } catch { }
