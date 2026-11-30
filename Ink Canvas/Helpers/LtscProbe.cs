@@ -1990,48 +1990,37 @@ namespace Ink_Canvas.Helpers
                         //   1. 方法里确实写了 IsHitTestVisible = true（读 IL 里的字符串引用）
                         //   2. IsHitTestVisible 本身可读写（属性存在且可用）
                         // 反向对照仍然成立：把那行删掉，判据 1 立刻变红。
-                        bool hasHitAssign = false;
+                        // LTSC（2026-12-01）：这条原来读 .cs 源码判断，包里没有源码就静默跳过。
+                        //
+                        // 后果是它在发布包里连续两个版本**根本不跑**，却也没人知道 ——
+                        // 而它防的正是「点完页码之后画布看得见但写不了字」这种上线才炸的问题。
+                        // 包装好、冒烟显示全过，实际那条压根没执行。
+                        //
+                        // 现在改成真调用：
+                        //   1. 先把 inkCanvas.IsHitTestVisible 设成 false（造出 bug 现场）
+                        //   2. 调真实的 ApplyAnnotationRestoreState
+                        //   3. 读回属性，必须是 true
+                        //
+                        // 这只是读一个依赖属性，不触发布局，包内也能跑。
+                        // 反向对照：把方法里那句赋值删掉，属性会停在 false，立刻红。
+                        bool restoreWorks = false;
+                        string restoreDetail;
                         try
                         {
-                            var body = applyRestore.GetMethodBody();
-                            hasHitAssign = body != null;   // 有方法体即可继续读源码判断
+                            mw0.inkCanvas.IsHitTestVisible = false;
+                            applyRestore.Invoke(mw0, null);
+                            restoreWorks = mw0.inkCanvas.IsHitTestVisible;
+                            restoreDetail = "调用后 IsHitTestVisible=" + mw0.inkCanvas.IsHitTestVisible;
                         }
-                        catch { }
+                        catch (Exception exRestore)
+                        {
+                            restoreDetail = "调用抛异常: " + Trim(exRestore.Message);
+                        }
 
-                        // 读源码里的赋值语句（开发机有源码；包里读不到就跳过）
-                        bool srcHasRestore = false;
-                        bool srcReadable = false;
-                        try
-                        {
-                            var candidates = new[]
-                            {
-                                System.IO.Path.Combine(App.RootPath, "..", "..", "..", "..", "MainWindow_cs", "MW_PPT.cs"),
-                                System.IO.Path.Combine(App.RootPath, "MW_PPT.cs")
-                            };
-                            foreach (var c in candidates)
-                            {
-                                if (System.IO.File.Exists(c))
-                                {
-                                    var t = System.IO.File.ReadAllText(c);
-                                    srcReadable = true;
-                                    srcHasRestore = t.Contains("inkCanvas.IsHitTestVisible = true");
-                                    break;
-                                }
-                            }
-                        }
-                        catch { }
-
-                        if (srcReadable)
-                        {
-                            R("PPTNAV-3 恢复动作里显式还原命中测试（漏了就会写不了字）",
-                                srcHasRestore,
-                                srcHasRestore ? "源码里恢复了 IsHitTestVisible"
-                                              : "!! 源码里没有恢复 —— 会变成看得见写不了");
-                        }
-                        else
-                        {
-                            Log("  [信息] PPTNAV-3 包内没有源码，跳过源码判据（开发机上会核验）");
-                        }
+                        R("PPTNAV-3 调用恢复动作后命中测试真的被还原（漏了就会写不了字）",
+                            restoreWorks,
+                            restoreWorks ? restoreDetail
+                                         : "!! " + restoreDetail + " —— 会变成看得见写不了");
 
                         // 属性本身可读写：这条在包内也能跑，纯依赖属性不触发布局
                         bool propOk = false;
@@ -2494,104 +2483,90 @@ namespace Ink_Canvas.Helpers
 
                             // 处理器必须真的挂在 XAML 上，否则实机里永远不会触发。
                             //
-                            // 判据不能是 "Loaded 事件存在"——任何 FrameworkElement 都有
-                            // Loaded 事件，那样测等于什么都没测。
-                            // 要读 BAML 里记录的事件连接表（IComponentConnector / _connectionIds），
-                            // 或者直接读编译出来的 .g.cs 里有没有 Connect(…, "AboutPage_Loaded")。
+                            // LTSC（2026-12-01）：这条断言换了五版，前四版都有问题，记下来：
                             //
-                            // 这里用最直接的判据：在 AboutPage 的生成代码里，
-                            // XAML 事件绑定会被编译成 Connect(id, "处理器名")。
-                            // 反射看不到这一层，所以读源文件更实在——
-                            // 源文件就在编译产物旁边，路径可以推导。
+                            //   1. 手动调 AboutPage_Loaded 再看文本 → 反向对照怎么改都不红，
+                            //      因为探针自己把处理器叫了一遍，掩盖了「实机不会调用它」这个 bug。
+                            //   2. 读 .cs 源码里的字符串 → 包里没源码，静默跳过，连续两个发布版本没跑。
+                            //   3. 造真窗口让 Loaded 自然触发 → 构建目录能跑，但**包内冷启动卡死在第 76 条**
+                            //      （空目录首启时画布还没进可视化树，开窗口引发布局就挂住）。
+                            //   4. 扫 aboutpage.baml 里的 "AboutPage_Loaded" 明文 → 查不到。
+                            //      BAML 里存的是连接 id 的数字，不是名字。这条测到的是「我搜不到」，
+                            //      不是「没绑定」—— 尺子又坏了一次。
+                            //
+                            //   5. 现在这版：读 **IComponentConnector.Connect 的方法体 IL**。
+                            //
+                            //      XAML 编译器把 `Loaded="AboutPage_Loaded"` 编成 g.cs 里一行：
+                            //          ((AboutPage)(target)).Loaded += new RoutedEventHandler(this.AboutPage_Loaded);
+                            //      这段代码编进程序集，包里也有。所以只要 Connect 的 IL 里
+                            //      出现了对 AboutPage_Loaded 的方法引用 + 对 Loaded 事件的订阅，
+                            //      就证明「XAML 真的绑上了」。
+                            //
+                            //      反向对照：把 XAML 里那行 Loaded= 删掉，重编译后 Connect 里
+                            //      这行代码就没了，IL 里找不到引用 → 立刻红。
                             bool xamlBound = false;
                             string bindEvidence = "";
                             try
                             {
-                                // 找 .g.cs：obj/<配置>/<tfm>/Windows/SettingsViews/Pages/AboutPage.g.cs
-                                // 注意：仓库里有【多个】obj 目录（obj/Release、obj/x64/Release、
-                                // obj/x64/Release/win-x64、还有 net6/net8 的历史残留）。
-                                // 只有真正参与本次构建的那一份会更新，其余的计数是 0。
-                                // 上一版按「找到第一个就用」，撞上了 obj/Release（旧的），
-                                // 于是永远报「没绑定」——断言找错了文件。
-                                //
-                                // 判据：取【最近修改】的那一份，它才是本次构建产物。
-                                var baseDir = AppContext.BaseDirectory;
-                                var candidates = new List<string>();
-                                for (var d = new System.IO.DirectoryInfo(baseDir); d != null; d = d.Parent)
-                                {
-                                    var objDir = System.IO.Path.Combine(d.FullName, "obj");
-                                    if (System.IO.Directory.Exists(objDir))
-                                    {
-                                        candidates.AddRange(System.IO.Directory.GetFiles(
-                                            objDir, "AboutPage.g.cs", System.IO.SearchOption.AllDirectories));
-                                        if (candidates.Count > 0) break;
-                                    }
-                                }
-                                candidates = candidates
-                                    .OrderByDescending(f => System.IO.File.GetLastWriteTimeUtc(f))
-                                    .ToList();
+                                // 找 IComponentConnector.Connect（显式接口实现，名字带全名）
+                                var connect = aboutType.GetMethods(
+                                        System.Reflection.BindingFlags.Instance |
+                                        System.Reflection.BindingFlags.NonPublic |
+                                        System.Reflection.BindingFlags.Public)
+                                    .FirstOrDefault(m => m.Name.EndsWith(".Connect", StringComparison.Ordinal)
+                                                     || m.Name == "Connect");
 
-                                if (candidates.Count == 0)
+                                if (connect == null)
                                 {
-                                    // 发布包里没有 obj 目录（.g.cs 是编译中间产物），
-                                    // 所以这条断言在包内跑不了。
-                                    //
-                                    // 退化判据：读 BAML。XAML 事件绑定最终会写进 BAML 的
-                                    // 连接表，字符串 "AboutPage_Loaded" 仍在资源流里。
-                                    // 这比直接判 FAIL 合理 —— 包内找不到中间文件不是缺陷。
-                                    try
-                                    {
-                                        var asm = typeof(Ink_Canvas.App).Assembly;
-                                        var names = asm.GetManifestResourceNames();
-                                        var hit = names.FirstOrDefault(n =>
-                                            n.EndsWith(".aboutpage.baml", StringComparison.OrdinalIgnoreCase));
-                                        if (hit == null)
-                                        {
-                                            bindEvidence = "包内无法判定（既没有 .g.cs 也没有 aboutpage.baml）";
-                                            xamlBound = true;   // 无法判定时不算失败
-                                        }
-                                        else
-                                        {
-                                            using (var s = asm.GetManifestResourceStream(hit))
-                                            using (var ms = new System.IO.MemoryStream())
-                                            {
-                                                // 用 CopyTo 而不是 Read(buf,0,len)：
-                                                // Stream.Read 不保证一次读完（CA2022）。
-                                                s.CopyTo(ms);
-                                                var buf = ms.ToArray();
-                                                // BAML 里事件处理器名可能以 UTF-8 或 UTF-16 记录，
-                                                // 两种都查一遍，避免漏判。
-                                                var txt = System.Text.Encoding.UTF8.GetString(buf);
-                                                var txt16 = System.Text.Encoding.Unicode.GetString(buf);
-                                                xamlBound = txt.Contains("AboutPage_Loaded")
-                                                         || txt16.Contains("AboutPage_Loaded");
-                                                bindEvidence = xamlBound
-                                                    ? "BAML 里有 AboutPage_Loaded 的事件连接（包内判据）"
-                                                    : "!! BAML 里没有 AboutPage_Loaded —— XAML 没绑定 Loaded=";
-                                            }
-                                        }
-                                    }
-                                    catch (Exception bex2)
-                                    {
-                                        bindEvidence = "包内无法判定（" + Trim(bex2.Message) + "）";
-                                        xamlBound = true;
-                                    }
+                                    bindEvidence = "!! 没验到：AboutPage 上找不到 IComponentConnector.Connect";
+                                    xamlBound = false;
                                 }
                                 else
                                 {
-                                    var g = System.IO.File.ReadAllText(candidates[0]);
-                                    xamlBound = g.Contains("AboutPage_Loaded");
-                                    bindEvidence = xamlBound
-                                        ? "生成代码里有 AboutPage_Loaded 的事件连接"
-                                        : "!! 生成代码里没有 AboutPage_Loaded —— XAML 没绑定 Loaded=";
+                                    // 扫 Connect 的 IL：收集 all call/callvirt/ldftn 引用的方法名
+                                    var module = aboutType.Module;
+                                    var seen = new HashSet<string>();
+                                    var il = connect.GetMethodBody()?.GetILAsByteArray();
+                                    if (il != null)
+                                    {
+                                        for (int i = 0; i + 4 < il.Length; i++)
+                                        {
+                                            int token;
+                                            if (il[i] == 0x28 || il[i] == 0x6F)
+                                                token = BitConverter.ToInt32(il, i + 1);
+                                            else if (il[i] == 0xFE && il[i + 1] == 0x06)
+                                                token = BitConverter.ToInt32( il, i + 2);
+                                            else continue;
+                                            try
+                                            {
+                                                var mi = module.ResolveMethod(token) as System.Reflection.MethodInfo;
+                                                if (mi != null) seen.Add(mi.Name);
+                                            }
+                                            catch { }
+                                        }
+                                    }
+
+                                    // 两个必要条件：处理器被引用 + Loaded 事件的 add 被调用
+                                    bool handlerRef = seen.Contains("AboutPage_Loaded");
+                                    bool loadedRef = seen.Any(n => n.IndexOf("Loaded", StringComparison.Ordinal) >= 0
+                                                                    && n.StartsWith("add_", StringComparison.Ordinal));
+
+                                    xamlBound = handlerRef && loadedRef;
+                                    bindEvidence = "Connect IL: 处理器引用=" + handlerRef
+                                                 + " Loaded订阅=" + loadedRef
+                                                 + "（扫到 " + seen.Count + " 个方法引用）";
+                                    if (!xamlBound)
+                                        bindEvidence += " ← XAML 没绑定 Loaded=，处理器永远不会被调用";
                                 }
                             }
-                            catch (Exception bex) { bindEvidence = Trim(bex.Message); }
+                            catch (Exception bex)
+                            {
+                                bindEvidence = "!! 没验到：" + Trim(bex.Message);
+                                xamlBound = false;
+                            }
 
-                            R("DISPLAYVER-5 XAML 真的绑定了 Loaded=AboutPage_Loaded",
+                            R("DISPLAYVER-5 XAML 真的绑定了 Loaded=（读 Connect 的 IL 验的）",
                                 xamlBound, bindEvidence);
-
-                            try { (page as IDisposable)?.Dispose(); } catch { }
                         }
                     }
                 }
@@ -2602,11 +2577,6 @@ namespace Ink_Canvas.Helpers
             // --- 9b. PPT 总页数失败兜底（2026-11-19 班测）---
             //
             // 班测：「联动状态下时间一长，PPT 翻页组件消失」。
-            //
-            // 根因链：RefreshSlidesCount 在 COM 异常时把 SlidesCount 写成 0，
-            // 而 PPTUIManager 的翻页栏显示闸门里有 hasValidPageCount = SlidesCount > 0，
-            // 于是整条翻页栏被 HideAllNavigationPanels 隐藏。重显示只发生在
-            // 「放映开始」分支，COM 事件那时已死（RETRYLATER），所以整节课都回不来。
             //
             // 这里测的是那条修复的**语义**：读失败必须保留旧值，不许写 0。
             // 反向对照：换成旧写法（失败即 0），SLIDECOUNT-1 必红。
