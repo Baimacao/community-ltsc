@@ -1144,10 +1144,21 @@ P1-2 托盘幽灵、P2-1 崩溃日志分类、P2-3 原子保存、P2-4 日志文
 
 ## 13.2 这一轮新查出的、值得做的
 
-### A. 液态玻璃浮动栏（约 15 条，独立子系统）
+### A. 液态玻璃浮动栏（约 15 条，独立子系统，**1797 行**）
 
-`LiquidGlassCapture` + `LiquidGlassMagnifier` + 像素着色器 + 独立的
-`InkCanvas.LiquidGlassMagHost` 工程。做法是：
+| 文件 | 行数 |
+|---|---|
+| `Windows/LiquidGlassBarWindow.xaml.cs` | 715 |
+| `Helpers/LiquidGlassMagnifier.cs` | 312 |
+| `MainWindow_cs/MW_LiquidGlassBar.cs` | 223 |
+| `Shaders/LiquidGlassEffect.cs` | 199 |
+| `Helpers/LiquidGlassCapture.cs` | 176 |
+| `Shaders/LiquidGlassEffect.hlsl` | 172 |
+| 另有独立工程 `InkCanvas.LiquidGlassMagHost` | — |
+
+**我们的现状**：全仓 `grep LiquidGlass` = 0，完全没有。
+
+做法是：
 
 - GDI `BitBlt` + `CAPTUREBLT` 抓整屏，冻结成 `BitmapSource` 缓存
 - 浮动栏按自身屏幕区域裁剪这张缓存图，移动时不重新截屏
@@ -1161,12 +1172,18 @@ P1-2 托盘幽灵、P2-1 崩溃日志分类、P2-3 原子保存、P2-4 日志文
 bool isMultiSelect = (Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Shift)) != 0;
 ```
 
-支持墨迹与图片/多媒体**同时多选并协同变换**。我们没有 —— 我们是单选。
+支持墨迹与图片/多媒体**同时多选并协同变换**。
+
+**我们的现状**：`MW_ElementsControls.cs` 里 `ModifierKeys.Control|Shift` 出现 **0 次**，
+`MW_ElementsControls.Collection.cs` 无 `isMultiSelect`。确认是单选。
 
 ### C. Shift 吸附直线（`2cd0fc93`）
 
 画线时按住 Shift 吸附成水平或垂直。触发点在 `Main_Grid_PreviewKeyUp`。
-**我们没有。** 这是画图类工具的常规能力。
+
+**我们的现状**：`MainWindow.xaml:26` 只有 `PreviewKeyDown`，**没有 `PreviewKeyUp`**。
+全仓 grep `RefreshLineShapeDrawingOnShiftToggle` / `SnapToHorizontal` = 0。
+这是画图类工具的常规能力，我们没有。
 
 ### D. 图片首次选中不闪锚点（`58f97a1a`、`1c79d417`）
 
@@ -1231,6 +1248,21 @@ bool isMultiSelect = (Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.
 **「我们这台机器没摄像头」不是不做的理由** —— 软件是给别人用的。
 没摄像头的人打开看到「未检测到摄像头」即可，不该由我们替他删掉功能。
 （例外：没硬件会崩的功能要做降级，不是不做。上游 `e1d7a407` 正是在修这个。）
+
+**规模（仅核心服务文件，不含 UI 工具项）**：
+
+| 文件 | 行数 |
+|---|---|
+| `DirectShowCameraService.cs` | 1722 |
+| `DocumentScanEnhancer.cs` | 522 |
+| `CpuPaperDetector.cs` | 281 |
+| `ICameraService.cs` | 229 |
+| `PaperDetectAccelerationResolver.cs` | 208 |
+| `PaperCornerRefiner.cs` | 103 |
+| `CameraServiceFactory.cs` | 17 |
+| 另有 8 个 `BoardBooth*ToolItem` 工具项 | — |
+
+合计 **3082 行**（不含 UI）。我们的现状：`VideoBoothToolItem` 44 行壳。
 
 ## 13.5 仍然没做的一件事
 
