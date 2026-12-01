@@ -493,49 +493,19 @@ namespace Ink_Canvas
             {
                 var ppt = Settings.PowerPointSettings;
 
-                // 计算有效值：位置 i 若 UseGlobalSettings=true，则采用全局字段值，否则采用位置自身字段值
-                // 偏移按位置类型区分：侧边(左侧/右侧)用全局侧边偏移，底部(左下/右下)用全局底部偏移
-                _pptUIManager.PPTLSButtonPosition = ppt.PPTLSUseGlobalSettings ? ppt.PPTGlobalSideButtonPosition : ppt.PPTLSButtonPosition;
-                _pptUIManager.PPTRSButtonPosition = ppt.PPTRSUseGlobalSettings ? ppt.PPTGlobalSideButtonPosition : ppt.PPTRSButtonPosition;
-                _pptUIManager.PPTLBButtonPosition = ppt.PPTLBUseGlobalSettings ? ppt.PPTGlobalBottomButtonPosition : ppt.PPTLBButtonPosition;
-                _pptUIManager.PPTRBButtonPosition = ppt.PPTRBUseGlobalSettings ? ppt.PPTGlobalBottomButtonPosition : ppt.PPTRBButtonPosition;
-
-                _pptUIManager.PPTLSButtonOpacity = ppt.PPTLSUseGlobalSettings ? ppt.PPTGlobalButtonOpacity : ppt.PPTLSButtonOpacity;
-                _pptUIManager.PPTRSButtonOpacity = ppt.PPTRSUseGlobalSettings ? ppt.PPTGlobalButtonOpacity : ppt.PPTRSButtonOpacity;
-                _pptUIManager.PPTLBButtonOpacity = ppt.PPTLBUseGlobalSettings ? ppt.PPTGlobalButtonOpacity : ppt.PPTLBButtonOpacity;
-                _pptUIManager.PPTRBButtonOpacity = ppt.PPTRBUseGlobalSettings ? ppt.PPTGlobalButtonOpacity : ppt.PPTRBButtonOpacity;
-
-                _pptUIManager.PPTLSButtonScale = ppt.PPTLSUseGlobalSettings ? ppt.PPTNavBarScale : ppt.PPTLSButtonScale;
-                _pptUIManager.PPTRSButtonScale = ppt.PPTRSUseGlobalSettings ? ppt.PPTNavBarScale : ppt.PPTRSButtonScale;
-                _pptUIManager.PPTLBButtonScale = ppt.PPTLBUseGlobalSettings ? ppt.PPTNavBarScale : ppt.PPTLBButtonScale;
-                _pptUIManager.PPTRBButtonScale = ppt.PPTRBUseGlobalSettings ? ppt.PPTNavBarScale : ppt.PPTRBButtonScale;
-
-                // 计算有效的 PPTButtonsDisplayOption：UseGlobalSettings 的位由 PPTGlobalButtonEnabled 决定
-                string str = ppt.PPTButtonsDisplayOption.ToString("D4");
-                if (str.Length < 4) str = "2222";
-                char[] c = str.ToCharArray();
-                // display option index: 0=LB, 1=RB, 2=LS, 3=RS
-                if (ppt.PPTLBUseGlobalSettings) c[0] = ppt.PPTGlobalButtonEnabled ? '2' : '1';
-                if (ppt.PPTRBUseGlobalSettings) c[1] = ppt.PPTGlobalButtonEnabled ? '2' : '1';
-                if (ppt.PPTLSUseGlobalSettings) c[2] = ppt.PPTGlobalButtonEnabled ? '2' : '1';
-                if (ppt.PPTRSUseGlobalSettings) c[3] = ppt.PPTGlobalButtonEnabled ? '2' : '1';
-                _pptUIManager.PPTButtonsDisplayOption = int.Parse(new string(c));
+                // LTSC（2026-12-01）：位置/透明度/缩放/显示选项/页码的有效值解析
+                // 全部收敛到 PPTUIManager.ResolveAppearanceFromSettings()，这里只调它。
+                //
+                // 原来这段解析写在这里，而这里全仓只有两个调用点、都在设置页、
+                // 且守卫是「正在放映」—— 进放映时没人调，于是默认「使用全局设置」
+                // 的用户改了全局值，实际放映时看不到变化（预览窗口自己算，所以预览是对的）。
+                // 两处各算一遍迟早会分叉，现在只有一处。
+                _pptUIManager.ResolveAppearanceFromSettings();
 
                 _pptUIManager.PPTSButtonsOption = ppt.PPTSButtonsOption;
                 _pptUIManager.PPTBButtonsOption = ppt.PPTBButtonsOption;
                 _pptUIManager.EnablePPTButtonPageClickable = ppt.EnablePPTButtonPageClickable;
                 _pptUIManager.EnablePPTButtonLongPressPageTurn = ppt.EnablePPTButtonLongPressPageTurn;
-                _pptUIManager.PPTNavBarScale = ppt.PPTNavBarScale;
-
-                // 有效的显示页码通过 PPTSButtonsOption / PPTBButtonsOption 间接传递（原有机制）
-                // 这里同步各位置的 ShowPageNumber 字段（UseGlobalSettings 时用全局值覆盖位置字段，保证下游读取一致）
-                //
-                // 黑色背景已删除：翻页条深浅现在强制跟随应用主题，
-                // 不再有每个位置一个的黑底开关。
-                if (ppt.PPTLSUseGlobalSettings) ppt.PPTLSShowPageNumber = ppt.PPTGlobalShowPageNumber;
-                if (ppt.PPTRSUseGlobalSettings) ppt.PPTRSShowPageNumber = ppt.PPTGlobalShowPageNumber;
-                if (ppt.PPTLBUseGlobalSettings) ppt.PPTLBShowPageNumber = ppt.PPTGlobalShowPageNumber;
-                if (ppt.PPTRBUseGlobalSettings) ppt.PPTRBShowPageNumber = ppt.PPTGlobalShowPageNumber;
 
                 _pptUIManager.UpdateNavigationPanelsVisibility();
                 _pptUIManager.UpdateNavigationButtonStyles();

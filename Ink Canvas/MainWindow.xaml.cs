@@ -1701,6 +1701,18 @@ namespace Ink_Canvas
         private bool _forceCloseFromExitOrRestartButton;
 
         /// <summary>
+        /// 放行后续 Closing 里的全部闸门（退出密码验证、二次确认、放映退出、白板退出）。
+        ///
+        /// LTSC（2026-12-01）：托盘「重启程序」跑在 App 分部类里
+        /// （MW_TrayIcon.cs），拿不到这个私有字段。原来它走的是
+        /// Current.Shutdown() 强制关闭，绕开了这些闸门，看着像能跑；
+        /// 但那条路同时绕开了互斥体释放，新实例起不来。
+        /// 改走 AppRestartHelper 之后必须显式放行，所以给一个方法，
+        /// 不把可变字段直接暴露出去。
+        /// </summary>
+        internal void AllowForceCloseForRestart() => _forceCloseFromExitOrRestartButton = true;
+
+        /// <summary>
         /// 处理主窗口的关闭流程：记录关闭事件，按需进行退出密码验证或多次确认并据此取消或允许关闭。
         /// </summary>
         /// <remarks>

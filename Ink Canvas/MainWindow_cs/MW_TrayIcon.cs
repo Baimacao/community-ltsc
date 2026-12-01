@@ -371,40 +371,37 @@ namespace Ink_Canvas
         /// <param name="sender">事件发送者</param>
         /// <param name="e">路由事件参数</param>
         /// <remarks>
-        /// 处理重启应用程序托盘菜单项的点击事件，包括以下步骤：
-        /// 1. 获取主窗口实例
-        /// 2. 如果主窗口已加载：
-        ///    - 设置IsAppExitByUser为true，表示用户主动退出
-        ///    - 尝试启动应用程序的新实例，带延迟参数
-        ///    - 捕获并记录启动新实例时可能出现的异常
-        ///    - 关闭当前应用程序实例
+        /// LTSC（2026-12-01）：托盘重启改为和设置页、语言切换走同一条路径。
+        ///
+        /// 原来这里是：
+        ///     Process.Start(new ProcessStartInfo(exePath, "-delay 2000") ...);
+        ///     Current.Shutdown();
+        ///
+        /// 两个问题：
+        ///   1. "-delay 2000" 全仓没有任何地方解析 —— 新实例启动后立刻做单实例
+        ///      互斥体检查。旧实例这时还活着，ret == false，新实例走进
+        ///      「检测到已运行实例」分支后 Environment.Exit(0) 直接退掉；
+        ///      紧接着旧实例 Current.Shutdown() 也退。净效果是
+        ///      **点了托盘重启，软件消失，没有起来**。
+        ///   2. Current.Shutdown() 走的是强制关闭，不会把
+        ///      _forceCloseFromExitOrRestartButton 置上，退出密码验证、
+        ///      PPT 放映退出、白板模式退出这几道闸门都可能拦一道。
+        ///
+        /// 现在交给 AppRestartHelper.RestartWithCurrentPrivileges()：
+        /// 先 ReleaseMutexForRestart() 放开互斥体，再启动新实例，
+        /// 新实例就不会被当成「重复运行」挡回去。
+        /// 权限语义也一致（当前是管理员就保持管理员，否则用普通权限）。
         /// </remarks>
         private void RestartAppTrayIconMenuItem_Clicked(object sender, RoutedEventArgs e)
         {
             var mainWin = (MainWindow)Current.MainWindow;
-            if (mainWin != null && mainWin.IsLoaded)
-            {
-                IsAppExitByUser = true;
+            if (mainWin == null || !mainWin.IsLoaded) return;
 
-                try
-                {
-                    // 启动新实例
-                    string exePath = Process.GetCurrentProcess().MainModule.FileName;
-                    ProcessStartInfo startInfo = new ProcessStartInfo();
-                    startInfo.FileName = exePath;
-                    startInfo.UseShellExecute = true;
+            // 放行后续 Closing 里的二次确认/退出密码/放映与白板退出闸门。
+            // 和浮动栏「退出」「重启」两个按钮的做法一致（MW_FloatingBarIcons.RightPanel.cs:48/:71）。
+            mainWin.AllowForceCloseForRestart();
 
-                    // 启动进程但不等待
-                    Process.Start(new ProcessStartInfo(exePath, "-delay 2000") { UseShellExecute = true });
-                }
-                catch (Exception ex)
-                {
-                    LogHelper.NewLog($"重启程序时出错: {ex.Message}");
-                }
-
-                // 退出当前实例
-                Current.Shutdown();
-            }
+            AppRestartHelper.RestartWithCurrentPrivileges();
         }
 
         /// <summary>

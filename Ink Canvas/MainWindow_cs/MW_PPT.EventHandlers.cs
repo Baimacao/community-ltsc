@@ -1168,7 +1168,19 @@ namespace Ink_Canvas
                             if (!Directory.Exists(folderPathForSave))
                                 Directory.CreateDirectory(folderPathForSave);
 
-                            int diagWritten = 0, diagSkipped = 0;
+                            // LTSC（2026-12-01）：磁盘 IO 必须搬到锁外。
+                            //
+                            // 原来这段把 File.WriteAllBytes 整个包在 lock (_memoryStreams) 里。
+                            // 磁盘忙、或者杀毒软件正在扫同一个文件时，写一个 .icstk 能卡几十秒，
+                            // 这期间任何持同一把锁的路径全被堵死：
+                            //   · OnPPTSlideShowNextSlide 切页        → 翻页没反应
+                            //   · ExitPPTPresentation 退出放映        → 点了没动静
+                            //   · MW_PPT.cs:1305 读当前页笔迹         → 画不出线
+                            // 现场表现就是「关掉 PPT 之后整个软件僵住」，而且看不出是谁在等锁。
+                            //
+                            // 现在锁内只做 ToArray() 快照，出锁再写盘。
+                            // 快照本身是纯内存拷贝，和遍历字典同级，不会明显拉长持锁时间。
+                            var snapshot = new List<(int page, byte[] bytes)>();
                             lock (_memoryStreams)
                             {
                                 for (int i = 1; i <= totalSlidesForSave; i++)
@@ -1177,30 +1189,50 @@ namespace Ink_Canvas
                                     {
                                         try
                                         {
-                                            byte[] allBytes = value.ToArray();
-                                            string filePath = Path.Combine(folderPathForSave, i.ToString("0000") + ".icstk");
-                                            if (allBytes.Length > 8)
-                                            {
-                                                File.WriteAllBytes(filePath, allBytes);
-                                                diagWritten++;
-                                            }
-                                            else if (File.Exists(filePath))
-                                            {
-                                                File.Delete(filePath);
-                                                diagSkipped++;
-                                            }
-                                            else
-                                            {
-                                                diagSkipped++;
-                                            }
+                                            snapshot.Add((i, value.ToArray()));
                                         }
                                         catch (Exception ex)
                                         {
-                                            LogHelper.WriteLogToFile($"为第 {i} 页保存墨迹文件失败: {ex}", LogHelper.LogType.Warning);
+                                            LogHelper.WriteLogToFile($"为第 {i} 页取墨迹快照失败: {ex}", LogHelper.LogType.Warning);
                                         }
                                     }
                                 }
                             }
+
+                            int diagWritten = 0, diagSkipped = 0;
+                            foreach (var (page, allBytes) in snapshot)
+                            {
+                                try
+                                {
+                                    string filePath = Path.Combine(folderPathForSave, page.ToString("0000") + ".icstk");
+                                    if (allBytes.Length > 8)
+                                    {
+                                        File.WriteAllBytes(filePath, allBytes);
+                                        diagWritten++;
+                                    }
+                                    else if (File.Exists(filePath))
+                                    {
+                                        File.Delete(filePath);
+                                        diagSkipped++;
+                                    }
+                                    else
+                                    {
+                                        diagSkipped++;
+                                    }
+                                }
+                                catch (Exception ex)
+                                {
+                                    LogHelper.WriteLogToFile($"为第 {page} 页保存墨迹文件失败: {ex}", LogHelper.LogType.Warning);
+                                }
+                            }
+
+                            // diagWritten / diagSkipped 原来只加不读，是死代码。
+                            // 这条路径出事时（笔迹没存上、页面错位）没有任何一行的答案，
+                            // 汇总一行成本几乎为零，事后能直接判断「是没取到快照」还是「写盘失败」。
+                            LogHelper.WriteLogToFile(
+                                $"[PPT笔迹] 写盘完成：快照页数={snapshot.Count} 写入={diagWritten} 跳过={diagSkipped} " +
+                                $"总页数={totalSlidesForSave} 文件夹={folderPathForSave}",
+                                LogHelper.LogType.Event);
                         }
                         catch (Exception ex)
                         {

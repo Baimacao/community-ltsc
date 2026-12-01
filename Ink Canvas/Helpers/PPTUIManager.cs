@@ -47,6 +47,71 @@ namespace Ink_Canvas.Helpers
         }
 
         /// <summary>
+        /// 按「使用全局设置」把四条翻页栏的有效值解析进本管理器的字段。
+        ///
+        /// LTSC（2026-12-01）：这个解析原来只存在于 MW_Settings.UpdatePPTUIManagerSettings()，
+        /// 而那个方法全仓只有两个调用点，都在设置页的处理器里，且守卫是
+        /// `if (_pptUIManager != null && IsInPPTPresentationMode)` —— 不在放映就不执行。
+        /// **进放映这条路从来没人调它。**
+        ///
+        /// 于是默认 PPTxxUseGlobalSettings = true 的用户，改「全局透明度/位置/缩放」时：
+        ///   · 预览窗口对（PPTPageFlipPreviewOverlayWindow 自己有正确的全局展开）
+        ///   · 实际翻页栏不对（读到的是位置自己的原始字段，停在旧值）
+        /// 班测感受就是「设置改了、预览也变了，放映时却没变」。
+        ///
+        /// 现在收敛成单点：进放映前、设置页改完，都先过这里。
+        /// 让「有效值」只有一个来源，而不是两处各算一遍。
+        /// </summary>
+        public void ResolveAppearanceFromSettings()
+        {
+            try
+            {
+                var ppt = MainWindow.Settings?.PowerPointSettings;
+                if (ppt == null) return;
+
+                // 偏移按位置类型区分：侧边用全局侧边偏移，底部用全局底部偏移。
+                PPTLSButtonPosition = ppt.PPTLSUseGlobalSettings ? ppt.PPTGlobalSideButtonPosition : ppt.PPTLSButtonPosition;
+                PPTRSButtonPosition = ppt.PPTRSUseGlobalSettings ? ppt.PPTGlobalSideButtonPosition : ppt.PPTRSButtonPosition;
+                PPTLBButtonPosition = ppt.PPTLBUseGlobalSettings ? ppt.PPTGlobalBottomButtonPosition : ppt.PPTLBButtonPosition;
+                PPTRBButtonPosition = ppt.PPTRBUseGlobalSettings ? ppt.PPTGlobalBottomButtonPosition : ppt.PPTRBButtonPosition;
+
+                PPTLSButtonOpacity = ppt.PPTLSUseGlobalSettings ? ppt.PPTGlobalButtonOpacity : ppt.PPTLSButtonOpacity;
+                PPTRSButtonOpacity = ppt.PPTRSUseGlobalSettings ? ppt.PPTGlobalButtonOpacity : ppt.PPTRSButtonOpacity;
+                PPTLBButtonOpacity = ppt.PPTLBUseGlobalSettings ? ppt.PPTGlobalButtonOpacity : ppt.PPTLBButtonOpacity;
+                PPTRBButtonOpacity = ppt.PPTRBUseGlobalSettings ? ppt.PPTGlobalButtonOpacity : ppt.PPTRBButtonOpacity;
+
+                PPTLSButtonScale = ppt.PPTLSUseGlobalSettings ? ppt.PPTNavBarScale : ppt.PPTLSButtonScale;
+                PPTRSButtonScale = ppt.PPTRSUseGlobalSettings ? ppt.PPTNavBarScale : ppt.PPTRSButtonScale;
+                PPTLBButtonScale = ppt.PPTLBUseGlobalSettings ? ppt.PPTNavBarScale : ppt.PPTLBButtonScale;
+                PPTRBButtonScale = ppt.PPTRBUseGlobalSettings ? ppt.PPTNavBarScale : ppt.PPTRBButtonScale;
+
+                PPTNavBarScale = ppt.PPTNavBarScale;
+
+                // 显示页码：跟随全局时用全局值覆盖位置字段，
+                // 保证下游（SetPageButtonVisibility）读哪个都不会拿到过期值。
+                if (ppt.PPTLSUseGlobalSettings) ppt.PPTLSShowPageNumber = ppt.PPTGlobalShowPageNumber;
+                if (ppt.PPTRSUseGlobalSettings) ppt.PPTRSShowPageNumber = ppt.PPTGlobalShowPageNumber;
+                if (ppt.PPTLBUseGlobalSettings) ppt.PPTLBShowPageNumber = ppt.PPTGlobalShowPageNumber;
+                if (ppt.PPTRBUseGlobalSettings) ppt.PPTRBShowPageNumber = ppt.PPTGlobalShowPageNumber;
+
+                // 显示选项：UseGlobalSettings 的位由 PPTGlobalButtonEnabled 决定。
+                // display option 位序：0=LB, 1=RB, 2=LS, 3=RS。
+                string str = ppt.PPTButtonsDisplayOption.ToString("D4");
+                if (str.Length < 4) str = "2222";
+                char[] c = str.ToCharArray();
+                if (ppt.PPTLBUseGlobalSettings) c[0] = ppt.PPTGlobalButtonEnabled ? '2' : '1';
+                if (ppt.PPTRBUseGlobalSettings) c[1] = ppt.PPTGlobalButtonEnabled ? '2' : '1';
+                if (ppt.PPTLSUseGlobalSettings) c[2] = ppt.PPTGlobalButtonEnabled ? '2' : '1';
+                if (ppt.PPTRSUseGlobalSettings) c[3] = ppt.PPTGlobalButtonEnabled ? '2' : '1';
+                PPTButtonsDisplayOption = int.Parse(new string(c));
+            }
+            catch (Exception ex)
+            {
+                LogHelper.WriteLogToFile($"解析翻页栏全局设置失败: {ex.Message}", LogHelper.LogType.Warning);
+            }
+        }
+
+        /// <summary>
         /// 把外观设置下发到四条导航栏。设置页改动后调用，放映开始时也调一次。
         /// </summary>
         public void ApplyAppearanceToAllBars()
@@ -61,6 +126,9 @@ namespace Ink_Canvas.Helpers
                 _dispatcher.InvokeAsync(ApplyAppearanceToAllBars);
                 return;
             }
+
+            // 先解析全局/独立，再往控件上下发 —— 否则下发的是上一次的旧值。
+            ResolveAppearanceFromSettings();
 
             var bars = new[]
             {
@@ -312,6 +380,10 @@ namespace Ink_Canvas.Helpers
             {
                 try
                 {
+                    // 位置/透明度/缩放的四个 Margin、四条栏的可见性都在这一个方法里落盘，
+                    // 所以进这里之前必须先有解析过的有效值。
+                    ResolveAppearanceFromSettings();
+
                     // 检查是否应该显示PPT按钮
                     // 不仅要检查按钮设置，还要确保确实在PPT放映模式下且页数有效
                     bool isInSlideShow = _mainWindow.PPTManager?.IsInSlideShow == true;
@@ -412,6 +484,10 @@ namespace Ink_Canvas.Helpers
             {
                 try
                 {
+                    // 样式下发前先按当前设置解析一次有效值。
+                    // 否则「使用全局设置」开着时，三个样式方法读到的还是上一次解析的结果。
+                    ResolveAppearanceFromSettings();
+
                     UpdateSideButtonStyles();
                     UpdateBottomButtonStyles();
                     ApplyNavBarScale();
@@ -537,16 +613,21 @@ namespace Ink_Canvas.Helpers
             {
                 var ppt = MainWindow.Settings.PowerPointSettings;
 
+                // 透明度一律读本管理器解析后的字段（PPTxxButtonOpacity），
+                // 不读 ppt.PPTxxButtonOpacity —— 后者是位置自己的原始值，
+                // 「使用全局设置」开着时它停在旧值上，改了全局也不生效。
+                // 解析在 ResolveAppearanceFromSettings() 里做，这里只消费结果。
+
                 // 左侧
                 var leftPageButtonVisibility = ppt.PPTLSShowPageNumber ? Visibility.Visible : Visibility.Collapsed;
                 _mainWindow.LeftSidePanelForPPTNavigation.SetPageButtonVisibility(leftPageButtonVisibility);
-                _mainWindow.LeftSidePanelForPPTNavigation.SetBarOpacity(ppt.PPTLSButtonOpacity);
+                _mainWindow.LeftSidePanelForPPTNavigation.SetBarOpacity(PPTLSButtonOpacity);
                 _mainWindow.LeftSidePanelForPPTNavigation.ApplyTheme(IsDarkThemeForNavBar());
 
                 // 右侧
                 var rightPageButtonVisibility = ppt.PPTRSShowPageNumber ? Visibility.Visible : Visibility.Collapsed;
                 _mainWindow.RightSidePanelForPPTNavigation.SetPageButtonVisibility(rightPageButtonVisibility);
-                _mainWindow.RightSidePanelForPPTNavigation.SetBarOpacity(ppt.PPTRSButtonOpacity);
+                _mainWindow.RightSidePanelForPPTNavigation.SetBarOpacity(PPTRSButtonOpacity);
                 _mainWindow.RightSidePanelForPPTNavigation.ApplyTheme(IsDarkThemeForNavBar());
             }
             catch (Exception ex)
@@ -564,13 +645,13 @@ namespace Ink_Canvas.Helpers
                 // 左下
                 var leftBottomPageButtonVisibility = ppt.PPTLBShowPageNumber ? Visibility.Visible : Visibility.Collapsed;
                 _mainWindow.LeftBottomPanelForPPTNavigation.SetPageButtonVisibility(leftBottomPageButtonVisibility);
-                _mainWindow.LeftBottomPanelForPPTNavigation.SetBarOpacity(ppt.PPTLBButtonOpacity);
+                _mainWindow.LeftBottomPanelForPPTNavigation.SetBarOpacity(PPTLBButtonOpacity);
                 _mainWindow.LeftBottomPanelForPPTNavigation.ApplyTheme(IsDarkThemeForNavBar());
 
                 // 右下
                 var rightBottomPageButtonVisibility = ppt.PPTRBShowPageNumber ? Visibility.Visible : Visibility.Collapsed;
                 _mainWindow.RightBottomPanelForPPTNavigation.SetPageButtonVisibility(rightBottomPageButtonVisibility);
-                _mainWindow.RightBottomPanelForPPTNavigation.SetBarOpacity(ppt.PPTRBButtonOpacity);
+                _mainWindow.RightBottomPanelForPPTNavigation.SetBarOpacity(PPTRBButtonOpacity);
                 _mainWindow.RightBottomPanelForPPTNavigation.ApplyTheme(IsDarkThemeForNavBar());
             }
             catch (Exception ex)

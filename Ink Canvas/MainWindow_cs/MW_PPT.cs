@@ -317,11 +317,11 @@ namespace Ink_Canvas
                 _pptUIManager.PPTButtonsDisplayOption = Settings.PowerPointSettings.PPTButtonsDisplayOption;
                 _pptUIManager.PPTSButtonsOption = Settings.PowerPointSettings.PPTSButtonsOption;
                 _pptUIManager.PPTBButtonsOption = Settings.PowerPointSettings.PPTBButtonsOption;
-                _pptUIManager.PPTLSButtonPosition = Settings.PowerPointSettings.PPTLSButtonPosition;
-                _pptUIManager.PPTRSButtonPosition = Settings.PowerPointSettings.PPTRSButtonPosition;
-                _pptUIManager.PPTLBButtonPosition = Settings.PowerPointSettings.PPTLBButtonPosition;
-                _pptUIManager.PPTRBButtonPosition = Settings.PowerPointSettings.PPTRBButtonPosition;
                 _pptUIManager.EnablePPTButtonPageClickable = Settings.PowerPointSettings.EnablePPTButtonPageClickable;
+                // LTSC（2026-12-01）：位置/透明度/缩放不在这里直接赋原始字段了。
+                // 原来这里写的是 Settings.PowerPointSettings.PPTLSButtonPosition 等原始值，
+                // 「使用全局设置」开着时它们是过期的；下面这一句会调
+                // ResolveAppearanceFromSettings() 一次性解析成有效值。
                 ApplyPPTNavBarAppearanceFromSettings();
 
                 // 设置页改完立刻下发外观，不用等下次进入放映。

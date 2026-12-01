@@ -3408,6 +3408,313 @@ namespace Ink_Canvas.Helpers
             }
             catch (Exception ex) { R("TOUCH", false, Trim(ex.Message)); }
 
+            // --- 14. 翻页栏「使用全局设置」的解析收敛（2026-12-01）---
+            //
+            // 缺陷原状：四条翻页栏的透明度读的是 Settings.PowerPointSettings.PPTxxButtonOpacity
+            // （位置自己的原始字段），而「有效值解析」只写在 MW_Settings.UpdatePPTUIManagerSettings 里，
+            // 那个方法全仓只有两个调用点、都在设置页、守卫是「正在放映」——进放映没人调。
+            // 于是默认 PPTxxUseGlobalSettings = true 的用户改全局透明度，实际放映看不到变化。
+            //
+            // 这条断言怎么才会红：
+            //   把 PPTGlobalButtonOpacity 设成 0.2、四个位置都跟随全局，
+            //   调 ResolveAppearanceFromSettings() 之后，四条栏的有效值必须全是 0.2。
+            //   如果有人把解析改回读原始字段（或者删掉这个方法），读到的会是上一次的旧值 → 红。
+            try
+            {
+                var pptS = Ink_Canvas.Windows.SettingsViews.Helpers.SettingsManager.Settings?.PowerPointSettings;
+                var mwS = Application.Current?.MainWindow as MainWindow;
+
+                // PPTUIManager 只在 InitializePPTManager 里创建，冒烟测试不跑那条路。
+                // 这里要验的是「解析逻辑对不对」，跟 PPT 有没有连上无关，
+                // 所以直接构造一个测试用实例 —— 它只会读 Settings，不碰任何控件。
+                var uiMgr = mwS?.PPTUIManager;
+                if (uiMgr == null && mwS != null)
+                {
+                    uiMgr = new Ink_Canvas.Helpers.PPTUIManager(mwS);
+                }
+
+                if (pptS == null || uiMgr == null)
+                {
+                    R("PPTG-1 翻页栏管理器可用", false,
+                        "Settings=" + (pptS == null ? "null" : "ok") + " MainWindow=" + (mwS == null ? "null" : "ok"));
+                }
+                else
+                {
+                    // 先备份，无论断言成败都要还原，别把设置留在脏的地方。
+                    double oGlobalOp = pptS.PPTGlobalButtonOpacity;
+                    double oLS = pptS.PPTLSButtonOpacity, oRS = pptS.PPTRSButtonOpacity;
+                    double oLB = pptS.PPTLBButtonOpacity, oRB = pptS.PPTRBButtonOpacity;
+                    bool oLSu = pptS.PPTLSUseGlobalSettings, oRSu = pptS.PPTRSUseGlobalSettings;
+                    bool oLBu = pptS.PPTLBUseGlobalSettings, oRBu = pptS.PPTRBUseGlobalSettings;
+                    double oMgrLS = uiMgr.PPTLSButtonOpacity, oMgrRS = uiMgr.PPTRSButtonOpacity;
+                    double oMgrLB = uiMgr.PPTLBButtonOpacity, oMgrRB = uiMgr.PPTRBButtonOpacity;
+                    try
+                    {
+                        // 全部跟随全局，且位置自己的旧值故意留成 0.9（≠ 全局值）——
+                        // 这样一旦有人退回「读位置原始字段」，读到的就是 0.9，一眼看穿。
+                        pptS.PPTLSUseGlobalSettings = true;
+                        pptS.PPTRSUseGlobalSettings = true;
+                        pptS.PPTLBUseGlobalSettings = true;
+                        pptS.PPTRBUseGlobalSettings = true;
+                        pptS.PPTLSButtonOpacity = 0.9;
+                        pptS.PPTRSButtonOpacity = 0.9;
+                        pptS.PPTLBButtonOpacity = 0.9;
+                        pptS.PPTRBButtonOpacity = 0.9;
+                        pptS.PPTGlobalButtonOpacity = 0.2;
+
+                        uiMgr.ResolveAppearanceFromSettings();
+
+                        bool allResolved =
+                            Math.Abs(uiMgr.PPTLSButtonOpacity - 0.2) < 1e-9 &&
+                            Math.Abs(uiMgr.PPTRSButtonOpacity - 0.2) < 1e-9 &&
+                            Math.Abs(uiMgr.PPTLBButtonOpacity - 0.2) < 1e-9 &&
+                            Math.Abs(uiMgr.PPTRBButtonOpacity - 0.2) < 1e-9;
+
+                        R("PPTG-1 跟随全局时四条栏都用全局透明度", allResolved,
+                            "管理器值 LS=" + uiMgr.PPTLSButtonOpacity + " RS=" + uiMgr.PPTRSButtonOpacity +
+                            " LB=" + uiMgr.PPTLBButtonOpacity + " RB=" + uiMgr.PPTRBButtonOpacity +
+                            " 期望全部=0.2（位置原始值 0.9 不该被读到）");
+
+                        // 反向：关掉全局后必须回到位置自己的值。
+                        // 只验正向的话，"永远返回全局值"的实现也能骗过第一条。
+                        pptS.PPTLSUseGlobalSettings = false;
+                        uiMgr.ResolveAppearanceFromSettings();
+                        bool backToOwn = Math.Abs(uiMgr.PPTLSButtonOpacity - 0.9) < 1e-9;
+                        R("PPTG-2 关闭跟随全局后回到位置自己的值", backToOwn,
+                            "LS=" + uiMgr.PPTLSButtonOpacity + " 期望=0.9");
+                    }
+                    finally
+                    {
+                        pptS.PPTGlobalButtonOpacity = oGlobalOp;
+                        pptS.PPTLSButtonOpacity = oLS;
+                        pptS.PPTRSButtonOpacity = oRS;
+                        pptS.PPTLBButtonOpacity = oLB;
+                        pptS.PPTRBButtonOpacity = oRB;
+                        pptS.PPTLSUseGlobalSettings = oLSu;
+                        pptS.PPTRSUseGlobalSettings = oRSu;
+                        pptS.PPTLBUseGlobalSettings = oLBu;
+                        pptS.PPTRBUseGlobalSettings = oRBu;
+                        uiMgr.PPTLSButtonOpacity = oMgrLS;
+                        uiMgr.PPTRSButtonOpacity = oMgrRS;
+                        uiMgr.PPTLBButtonOpacity = oMgrLB;
+                        uiMgr.PPTRBButtonOpacity = oMgrRB;
+                    }
+
+                    R("PPTG-3 设置已还原",
+                        Math.Abs(pptS.PPTGlobalButtonOpacity - oGlobalOp) < 1e-9 &&
+                        Math.Abs(pptS.PPTLSButtonOpacity - oLS) < 1e-9,
+                        "全局=" + pptS.PPTGlobalButtonOpacity + " LS=" + pptS.PPTLSButtonOpacity);
+
+                    // ---- PPTG-4：真正的下沉点也必须用解析后的值 ----
+                    //
+                    // 上面三条都在验解析器本身。反向对照时发现它们抓不到关键错误：
+                    // 把 UpdateSideButtonStyles 改回 SetBarOpacity(ppt.PPTLSButtonOpacity)
+                    // 之后，PPTG-1 依然绿 —— 因为解析器没问题，是消费它的人没用它。
+                    // 也就是说光验解析器是纸笔证据，得盯住「值被谁取走」。
+                    //
+                    // 判据：UpdateSideButtonStyles / UpdateBottomButtonStyles 的 IL 里，
+                    // 不允许出现对 Settings 上 PPTxxButtonOpacity 属性的 get 调用。
+                    // 允许出现的是 PPTUIManager 自己的同名属性（DeclaringType 不同，能区分）。
+                    var uiType = typeof(Ink_Canvas.Helpers.PPTUIManager);
+                    // 这几个属性挂在 Settings.PowerPointSettings 上，不是 Settings 本身。
+                    // 第一版把类型写成 typeof(Ink_Canvas.Settings)，结果一处都匹配不到 ——
+                    // 尺子把「没有违规」和「类型写错了」报成同一个 PASS。
+                    var pptSettingsType = typeof(Ink_Canvas.Settings).Assembly
+                        .GetType("Ink_Canvas.PowerPointSettings");
+                    var rawReaders = new List<string>();
+
+                    foreach (var styleName in new[] { "UpdateSideButtonStyles", "UpdateBottomButtonStyles" })
+                    {
+                        var styleMethod = uiType.GetMethod(styleName,
+                            BindingFlags.NonPublic | BindingFlags.Instance);
+                        if (styleMethod == null) { rawReaders.Add(styleName + "(找不到)"); continue; }
+
+                        var styleIl = styleMethod.GetMethodBody()?.GetILAsByteArray();
+                        if (styleIl == null) { rawReaders.Add(styleName + "(无方法体)"); continue; }
+
+                        for (int i = 0; i + 4 < styleIl.Length; i++)
+                        {
+                            if (styleIl[i] != 0x28 && styleIl[i] != 0x6F) continue;
+                            int tk = BitConverter.ToInt32(styleIl, i + 1);
+                            MethodInfo callee = null;
+                            try { callee = styleMethod.Module.ResolveMethod(tk) as MethodInfo; }
+                            catch { continue; }
+                            if (callee == null) continue;
+                            if (pptSettingsType != null && callee.DeclaringType == pptSettingsType &&
+                                callee.Name.EndsWith("ButtonOpacity", StringComparison.Ordinal))
+                            {
+                                rawReaders.Add(styleName + "→" + callee.Name);
+                            }
+                        }
+                    }
+
+                    R("PPTG-4 下发样式时读的是解析后的值，不是原始设置", rawReaders.Count == 0,
+                        rawReaders.Count == 0
+                            ? "IL 里两处样式方法都没读 Settings.PPTxxButtonOpacity"
+                            : "!! 仍在读原始设置：" + string.Join("；", rawReaders) +
+                              "（「使用全局设置」开着时它们是过期值，改了全局不生效）");
+                }
+            }
+            catch (Exception ex) { R("PPTG", false, Trim(ex.Message)); }
+
+            // --- 15. PPT 关放映写盘：磁盘 IO 不能在 _memoryStreams 锁内（2026-12-01）---
+            //
+            // 缺陷原状：OnPPTSlideShowEnd 的保存循环把 File.WriteAllBytes 整个包在
+            // lock (_memoryStreams) 里。磁盘忙/杀软扫描时写一个 .icstk 卡几十秒，
+            // 期间切页、退出放映、读当前页笔迹全被堵住 —— 现场是「关掉 PPT 后整个软件僵住」。
+            //
+            // 这条断言读的是真实 IL：在 OnPPTSlideShowEnd 的方法体里，
+            // 不允许出现「call File::WriteAllBytes」出现在「call Monitor::Enter」之后
+            // 而没有对应的 Exit。只要有人把写盘挪回锁里就会红。
+            //
+            // 为什么用 IL 而不是"看源码有没有 File.WriteAllBytes"：
+            // 源码里那三行永远在（锁外也在），只查存在性永远绿。
+            try
+            {
+                // 为什么是全程序集扫而不是只扫 OnPPTSlideShowEnd：
+                // 试过两个版本都查错地方 ——
+                //   第一版：对 async void 直接 GetMethodBody() → 拿到的是
+                //          Start<TStateMachine> 的壳，里面没有任何业务调用；
+                //   第二版：跟到状态机的 MoveNext → 有了，但真正的写盘在
+                //          await Task.Run(() => {...}) 那个 lambda 里，
+                //          lambda 编译到另一个闭包类（<>c__DisplayClass..），
+                //          不在状态机类型下面，照样扫不到。
+                // 与其一层层猜编译器的产物长什么样，不如把「锁内做磁盘 IO」
+                // 当成全局不变量来查：任何方法里 WriteAllBytes 落在 Monitor.Enter
+                // 之后、Exit 之前，就是违规。这样连以后的同类改动也一并守住。
+                var asm = typeof(MainWindow).Assembly;
+                var offenders = new List<string>();
+                int methodsWithWrite = 0;
+                int methodsScanned = 0;
+
+                void ScanOne(MethodBase mb)
+                {
+                    byte[] bytes;
+                    try { bytes = mb.GetMethodBody()?.GetILAsByteArray(); }
+                    catch { return; }
+                    if (bytes == null) return;
+
+                    methodsScanned++;
+                    Module m = mb.Module;
+                    int enterDepth = 0;
+                    bool wroteHere = false;
+                    bool wroteUnderLock = false;
+
+                    for (int i = 0; i + 4 < bytes.Length; i++)
+                    {
+                        if (bytes[i] != 0x28 && bytes[i] != 0x6F) continue;
+                        int token = BitConverter.ToInt32(bytes, i + 1);
+                        MethodInfo callee;
+                        try { callee = m.ResolveMethod(token) as MethodInfo; }
+                        catch { continue; }
+                        if (callee == null) continue;
+
+                        if (callee.DeclaringType == typeof(System.Threading.Monitor) && callee.Name == "Enter")
+                            enterDepth++;
+                        else if (callee.DeclaringType == typeof(System.Threading.Monitor) && callee.Name == "Exit")
+                        {
+                            if (enterDepth > 0) enterDepth--;
+                        }
+                        else if (callee.DeclaringType == typeof(System.IO.File) && callee.Name == "WriteAllBytes")
+                        {
+                            wroteHere = true;
+                            if (enterDepth > 0) wroteUnderLock = true;
+                        }
+                    }
+
+                    if (wroteHere) methodsWithWrite++;
+                    if (wroteUnderLock) offenders.Add(mb.DeclaringType?.Name + "." + mb.Name);
+                }
+
+                const BindingFlags allFlags = BindingFlags.Public | BindingFlags.NonPublic |
+                                              BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+
+                var typeQueue = new Queue<Type>();
+                foreach (var t in asm.GetTypes())
+                {
+                    if (t.FullName != null && t.FullName.StartsWith("Ink_Canvas")) typeQueue.Enqueue(t);
+                }
+                while (typeQueue.Count > 0)
+                {
+                    var t = typeQueue.Dequeue();
+                    try
+                    {
+                        foreach (var mm in t.GetMethods(allFlags)) ScanOne(mm);
+                        foreach (var cc in t.GetConstructors(allFlags)) ScanOne(cc);
+                        foreach (var nt in t.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic))
+                            typeQueue.Enqueue(nt);
+                    }
+                    catch { }
+                }
+
+                // 尺子校准：先证明这个扫描器真的能看到 WriteAllBytes。
+                // 一条都看不到说明扫描逻辑本身坏了，后面的 PASS 不能信。
+                R("PPTLOCK-1 扫描器能看到写盘调用（尺子校准）", methodsWithWrite > 0,
+                    "扫了 " + methodsScanned + " 个方法，其中 " + methodsWithWrite +
+                    " 个调 File::WriteAllBytes" + (methodsWithWrite == 0 ? " —— 尺子坏了，下面的结论不可信" : ""));
+
+                R("PPTLOCK-2 没有任何方法在 Monitor 锁内写盘", offenders.Count == 0,
+                    offenders.Count == 0
+                        ? "扫过 " + methodsScanned + " 个方法，锁内写盘 0 处"
+                        : "!! 这些方法在锁内做磁盘 IO：" + string.Join("；", offenders));
+            }
+            catch (Exception ex) { R("PPTLOCK", false, Trim(ex.Message)); }
+
+            // --- 16. 托盘重启不再用未实现的 "-delay"（2026-12-01）---
+            //
+            // 缺陷原状：托盘「重启程序」Process.Start(exePath, "-delay 2000") 然后 Current.Shutdown()。
+            // "-delay 2000" 全仓没有解析，新实例立刻撞互斥体 → 自己 Environment.Exit(0)，
+            // 旧实例接着退出 —— 点了重启软件就消失了。
+            //
+            // 断言：全仓不允许再出现 "-delay" 启动参数，且托盘重启必须调到 AppRestartHelper。
+            try
+            {
+                var trayType = typeof(App);
+                var restartMethod = trayType
+                    .GetMethods(BindingFlags.NonPublic | BindingFlags.Instance)
+                    .FirstOrDefault(m => m.Name == "RestartAppTrayIconMenuItem_Clicked");
+
+                if (restartMethod == null)
+                {
+                    R("RESTART-1 找到托盘重启方法", false, "!! 找不到 RestartAppTrayIconMenuItem_Clicked");
+                }
+                else
+                {
+                    var il = restartMethod.GetMethodBody()?.GetILAsByteArray();
+                    var mod = restartMethod.Module;
+                    bool callsRestartHelper = false;
+                    bool callsShutdownDirectly = false;
+
+                    if (il != null)
+                    {
+                        for (int i = 0; i + 4 < il.Length; i++)
+                        {
+                            if (il[i] != 0x28 && il[i] != 0x6F) continue;
+                            int token = BitConverter.ToInt32(il, i + 1);
+                            try
+                            {
+                                var callee = mod.ResolveMethod(token) as System.Reflection.MethodInfo;
+                                if (callee == null) continue;
+                                if (callee.DeclaringType == typeof(Ink_Canvas.Helpers.AppRestartHelper))
+                                    callsRestartHelper = true;
+                                if (callee.Name == "Shutdown" &&
+                                    callee.DeclaringType == typeof(System.Windows.Application))
+                                    callsShutdownDirectly = true;
+                            }
+                            catch { }
+                        }
+                    }
+
+                    R("RESTART-1 托盘重启走 AppRestartHelper（先放互斥体再启新实例）", callsRestartHelper,
+                        callsRestartHelper ? "IL 里 call 到 AppRestartHelper"
+                                           : "!! 没调 AppRestartHelper —— 新实例会被互斥体挡回去");
+
+                    R("RESTART-2 托盘重启不再直接 Shutdown 跳过互斥体释放", !callsShutdownDirectly,
+                        callsShutdownDirectly ? "!! 仍然直接 Application.Shutdown()" : "没有直接 Shutdown");
+                }
+            }
+            catch (Exception ex) { R("RESTART", false, Trim(ex.Message)); }
+
             Log("=== 冒烟自测结束: PASS=" + pass + " FAIL=" + fail + " ===");
         }
         /// <summary>
