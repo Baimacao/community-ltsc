@@ -614,22 +614,83 @@ namespace Ink_Canvas
         /// </remarks>
         private void GridInkCanvasSelectionCover_MouseUp(object sender, MouseButtonEventArgs e)
         {
-            if (!isGridInkCanvasSelectionCoverMouseDown) return;
-
-            // 结束墨迹拖动
+            // LTSC（2026-12-01 班测：「套索选中笔迹，用完一次就用不了了」）：
+            //
+            // 这里原来是 if (!isGridInkCanvasSelectionCoverMouseDown) return;
+            // 也就是「没收到过 Down 就不做收尾」。听起来合理，实际会卡死：
+            //
+            //   Down 可能根本没到这一层（点在选区边缘、被上层元素先接走、
+            //   或者 Down 被 TryBlockFrozenPageMutation 拦下直接 return ——
+            //   那时 isGridInkCanvasSelectionCoverMouseDown 还没被置上）。
+            //   但 Up 到达时，isStrokeDragging 可能已经是 true（上一次拖动没收尾），
+            //   于是这一层带着「正在拖动 + 还捕获着鼠标」留在原地，
+            //   之后所有点击都被它吞掉 —— 用户看到的就是「用完一次就用不了了」。
+            //
+            // 收尾必须是无条件的：不管 Down 有没有经过这里，Up 来了就得把
+            // 拖动状态和鼠标捕获清干净。只有「要不要隐藏选择栏」才需要看有没有选中。
             if (isStrokeDragging)
             {
                 isStrokeDragging = false;
-                GridInkCanvasSelectionCover.ReleaseMouseCapture();
+                try { GridInkCanvasSelectionCover.ReleaseMouseCapture(); } catch { }
                 GridInkCanvasSelectionCover.Cursor = Cursors.Arrow;
             }
 
             isGridInkCanvasSelectionCoverMouseDown = false;
 
-            // 只有在没有选中墨迹时才隐藏选中栏
-            if (inkCanvas.GetSelectedStrokes().Count == 0)
+            // 兜底：鼠标已经被系统放开了但捕获还留着，也清掉。
+            // 状态卡死最常见的就是这一种 —— ReleaseMouseCapture 从来没被调到。
+            try
             {
-                GridInkCanvasSelectionCover.Visibility = Visibility.Collapsed;
+                if (GridInkCanvasSelectionCover.IsMouseCaptured && e.LeftButton == MouseButtonState.Released)
+                    GridInkCanvasSelectionCover.ReleaseMouseCapture();
+            }
+            catch { }
+
+            // 收尾时重新判定覆盖层该不该显示。
+            //
+            // LTSC（2026-12-01 18:30 班测「PDF 移动功能异常」「圈套选仍然异常」）：
+            //
+            // 这一层是铺满整个画布的 Grid（Background="#01FFFFFF"），
+            // 只要它可见，下面所有元素都收不到鼠标 —— 包括 PDF。
+            //
+            // 原来只有「没有选中墨迹」时才把它收起来，于是出现这种情况：
+            // 选中过笔迹之后覆盖层被设成 Visible（见 inkCanvas_SelectionChanged），
+            // 之后就算选择被程序清空，也没有任何一条路径把它拿下去，
+            // 老师看到的就是「PDF 拖不动」「套索用完就废」。
+            //
+            // 改成每次鼠标抬起都按当前真实状态重新决定一次，
+            // 而不是假设「上一次是谁把它打开的，就该由谁来关」。
+            SyncSelectionCoverVisibility();
+        }
+
+        /// <summary>
+        /// 按当前真实选择状态，把选择覆盖层的可见性重新对齐一次。
+        ///
+        /// 判据只有两条：
+        ///   · 有选中笔迹 —— 需要这层来接拖动/缩放，显示
+        ///   · 没有选中笔迹 —— 这层只会挡路，收起
+        ///
+        /// 图片/PDF 被选中时同样收起：它们的拖动由元素自己的事件处理，
+        /// 不经过这一层。
+        /// </summary>
+        private void SyncSelectionCoverVisibility()
+        {
+            try
+            {
+                if (GridInkCanvasSelectionCover == null) return;
+
+                bool needCover = inkCanvas != null
+                              && inkCanvas.GetSelectedStrokes() != null
+                              && inkCanvas.GetSelectedStrokes().Count > 0;
+
+                var target = needCover ? Visibility.Visible : Visibility.Collapsed;
+                if (GridInkCanvasSelectionCover.Visibility != target)
+                    GridInkCanvasSelectionCover.Visibility = target;
+            }
+            catch (Exception ex)
+            {
+                LogHelper.WriteLogToFile(
+                    "同步选择覆盖层可见性失败: " + ex.Message, LogHelper.LogType.Warning);
             }
         }
 
@@ -699,7 +760,13 @@ namespace Ink_Canvas
         /// </remarks>
         private void inkCanvas_SelectionChanged(object sender, EventArgs e)
         {
-            if (isProgramChangeStrokeSelection) return;
+            // 闸门开着 = 程序自己在改选择，此时不做 UI 反应，但要保证
+            // 覆盖层状态不会因此停在过期的位置上 —— 那正是「用完一次就废」的成因。
+            if (isProgramChangeStrokeSelection)
+            {
+                SyncSelectionCoverVisibility();
+                return;
+            }
 
             // 优先检查墨迹选择状态
             if (inkCanvas.GetSelectedStrokes().Count > 0)
@@ -930,38 +997,53 @@ namespace Ink_Canvas
         {
             dec.Remove(e.TouchDevice.Id);
             if (dec.Count >= 1) return;
+
+            // LTSC（2026-12-01）：isProgramChangeStrokeSelection 是「程序自己在改选择」的
+            // 重入闸门，inkCanvas_SelectionChanged 第一行就靠它 return。
+            // 一旦它停在 true，之后所有选择变更都会被静默丢掉 ——
+            // 表现就是「选过一次之后，点哪都没反应」。
+            //
+            // 原来只在触摸抬起时清一次，但下面还有 return 分支（点击落在选区内部）。
+            // 现在改成「进入收尾就先清」，并在离开前用 try/finally 保证它一定被复位。
             isProgramChangeStrokeSelection = false;
-
-            lastDragPointInCanvas = new Point(0, 0);
-
-            var touchUpPoint = e.GetTouchPoint(null).Position;
-            if (lastTouchPointOnGridInkCanvasCover == touchUpPoint)
+            try
             {
-                var touchPointInCanvas = e.GetTouchPoint(inkCanvas).Position;
-                var selectionBounds = inkCanvas.GetSelectionBounds();
+                lastDragPointInCanvas = new Point(0, 0);
 
-                if (!(touchPointInCanvas.X < selectionBounds.Left) &&
-                    !(touchPointInCanvas.Y < selectionBounds.Top) &&
-                    !(touchPointInCanvas.X > selectionBounds.Right) &&
-                    !(touchPointInCanvas.Y > selectionBounds.Bottom))
+                var touchUpPoint = e.GetTouchPoint(null).Position;
+                if (lastTouchPointOnGridInkCanvasCover == touchUpPoint)
                 {
-                    return;
+                    var touchPointInCanvas = e.GetTouchPoint(inkCanvas).Position;
+                    var selectionBounds = inkCanvas.GetSelectionBounds();
+
+                    if (!(touchPointInCanvas.X < selectionBounds.Left) &&
+                        !(touchPointInCanvas.Y < selectionBounds.Top) &&
+                        !(touchPointInCanvas.X > selectionBounds.Right) &&
+                        !(touchPointInCanvas.Y > selectionBounds.Bottom))
+                    {
+                        return;
+                    }
+                    isProgramChangeStrokeSelection = true;
+                    inkCanvas.Select(new StrokeCollection());
+                    GridInkCanvasSelectionCover.Visibility = Visibility.Collapsed;
+                    StrokesSelectionClone = new StrokeCollection();
                 }
-                isProgramChangeStrokeSelection = true;
-                inkCanvas.Select(new StrokeCollection());
-                GridInkCanvasSelectionCover.Visibility = Visibility.Collapsed;
+                else if (inkCanvas.GetSelectedStrokes().Count == 0)
+                {
+                    GridInkCanvasSelectionCover.Visibility = Visibility.Collapsed;
+                    StrokesSelectionClone = new StrokeCollection();
+                }
+                else
+                {
+                    GridInkCanvasSelectionCover.Visibility = Visibility.Visible;
+                    StrokesSelectionClone = new StrokeCollection();
+                }
+            }
+            finally
+            {
+                // 不管走哪个分支（包括上面那个 return），闸门都必须复位。
+                // 卡在 true 的后果是「选过一次之后点哪都没反应」。
                 isProgramChangeStrokeSelection = false;
-                StrokesSelectionClone = new StrokeCollection();
-            }
-            else if (inkCanvas.GetSelectedStrokes().Count == 0)
-            {
-                GridInkCanvasSelectionCover.Visibility = Visibility.Collapsed;
-                StrokesSelectionClone = new StrokeCollection();
-            }
-            else
-            {
-                GridInkCanvasSelectionCover.Visibility = Visibility.Visible;
-                StrokesSelectionClone = new StrokeCollection();
             }
         }
 
@@ -1151,19 +1233,41 @@ namespace Ink_Canvas
         /// 根据给定的选择边界定位并设置八个缩放/移动把手的位置，四个把手在各边外扩展 8 像素，四个角把手完全位于外部。
         /// </summary>
         /// <param name="bounds">当前选区在画布坐标系中的边界矩形（未包含用于显示的 8 像素外扩展）。</param>
+        /// <summary>
+        /// 缩放柄的命中区边长。
+        ///
+        /// LTSC（2026-12-01 班测：「圈套索的选择框顶点定位键触摸判定区太小了，
+        /// 而且拉伸一次就拉不了了」）：
+        ///
+        /// 原来是 8×8 的可见方块，可见尺寸就是命中尺寸。成年人指尖接触面约 9mm
+        /// （约 34px @96DPI），8px 连鼠标都要瞄准，手指基本点不中。
+        /// 点不中就直接落到下层，用户看到的是「拉一次之后就拉不动了」——
+        /// 其实第一次是运气好点中了，第二次点偏了而已。
+        ///
+        /// 28 和图片选择框那边保持一致。再大就会盖住相邻的柄
+        /// （选中小块笔迹时四个角会挤在一起），所以不再往上加。
+        /// </summary>
+        private const double HandleHitSize = 28;
+
         private void UpdateSelectionHandles(Rect bounds)
         {
-            // 四个边选择点，向外扩展8像素
-            TopHandle.Margin = new Thickness(bounds.Left + bounds.Width / 2 - 4, bounds.Top - 12, 0, 0);
-            BottomHandle.Margin = new Thickness(bounds.Left + bounds.Width / 2 - 4, bounds.Bottom + 4, 0, 0);
-            LeftHandle.Margin = new Thickness(bounds.Left - 12, bounds.Top + bounds.Height / 2 - 4, 0, 0);
-            RightHandle.Margin = new Thickness(bounds.Right + 4, bounds.Top + bounds.Height / 2 - 4, 0, 0);
+            // 命中区中心对准原来的位置。
+            //   原来边柄是 8×8、中心在边界外 8px；角柄中心也在边界外 8px。
+            //   换成 28×28 之后，要让中心落回同一处，就得往外多挪 10px。
+            double h = HandleHitSize / 2;
+            double centerOut = 8;   // 中心相对选区边界的偏移，保持原值
 
-            // 四个角选择点，完全位于选择框外部
-            TopLeftHandle.Margin = new Thickness(bounds.Left - 12, bounds.Top - 12, 0, 0);
-            TopRightHandle.Margin = new Thickness(bounds.Right + 4, bounds.Top - 12, 0, 0);
-            BottomLeftHandle.Margin = new Thickness(bounds.Left - 12, bounds.Bottom + 4, 0, 0);
-            BottomRightHandle.Margin = new Thickness(bounds.Right + 4, bounds.Bottom + 4, 0, 0);
+            // 四个边选择点
+            TopHandle.Margin    = new Thickness(bounds.Left + bounds.Width / 2 - h, bounds.Top    - (centerOut + h), 0, 0);
+            BottomHandle.Margin = new Thickness(bounds.Left + bounds.Width / 2 - h, bounds.Bottom + (centerOut - h), 0, 0);
+            LeftHandle.Margin   = new Thickness(bounds.Left - (centerOut + h),         bounds.Top + bounds.Height / 2 - h, 0, 0);
+            RightHandle.Margin  = new Thickness(bounds.Right + (centerOut - h),        bounds.Top + bounds.Height / 2 - h, 0, 0);
+
+            // 四个角选择点
+            TopLeftHandle.Margin     = new Thickness(bounds.Left  - (centerOut + h), bounds.Top    - (centerOut + h), 0, 0);
+            TopRightHandle.Margin    = new Thickness(bounds.Right + (centerOut - h), bounds.Top    - (centerOut + h), 0, 0);
+            BottomLeftHandle.Margin  = new Thickness(bounds.Left  - (centerOut + h), bounds.Bottom + (centerOut - h), 0, 0);
+            BottomRightHandle.Margin = new Thickness(bounds.Right + (centerOut - h), bounds.Bottom + (centerOut - h), 0, 0);
         }
 
         /// <summary>

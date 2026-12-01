@@ -1230,17 +1230,81 @@ namespace Ink_Canvas
             }
 
             string timestamp = "img_" + DateTime.Now.ToString("yyyyMMdd_HH_mm_ss_fff");
-            string newFilePath = Path.Combine(savePath, timestamp + fileExtension);
+            // 归一成绝对路径再往下走。savePath 来自设置，可能是相对路径
+            // （班测日志里就是 "File Dependency\img_....jpg" 没有盘符）。
+            // 不归一的话，「复制到哪」和「从哪读」会按各自的相对基准解析，
+            // 一旦工作目录不同就指向两个地方。
+            string newFilePath = Path.GetFullPath(Path.Combine(savePath, timestamp + fileExtension));
 
             await Task.Run(() => File.Copy(filePath, newFilePath, true));
 
             return await Dispatcher.InvokeAsync(() =>
             {
-                BitmapImage bitmapImage = new BitmapImage();
-                bitmapImage.BeginInit();
-                bitmapImage.UriSource = new Uri(newFilePath);
-                bitmapImage.CacheOption = BitmapCacheOption.OnLoad;
-                bitmapImage.EndInit();
+                // LTSC（2026-12-01 班测崩溃）：
+                //   System.UriFormatException: Invalid URI: The format of the URI could not be determined.
+                //   栈: CreateAndCompressImageAsync → new Uri(...)
+                //
+                // 原因是 new Uri(string) 的两个坑叠在一起：
+                //
+                //   1. 不传 UriKind 时它按「相对或绝对」猜。文件名里带空格、
+                //      中文、或者路径本身合法但被当成相对 URI 解析时，都会走到
+                //      「格式无法确定」这条异常上。班机上用户目录是
+                //      C:\Users\248班\Downloads\ICC-CE-Lite-0.1f-daily\...
+                //      —— 里面有中文，正好踩中。
+                //
+                //   2. 扩展名不受 BitmapImage 支持时，就算 Uri 造出来了，
+                //      后面 EndInit 也会抛。而这里 Copy 已经成功，崩在加载这一步，
+                //      等于文件复制了一份、界面什么都没插进去。
+                //
+                // ── 第二次修（2026-12-01 18:30 班测，仍然失败）──
+                //
+                // 上一版改成 UriKind.Absolute 是错的方向。班测日志：
+                //   无法加载 File Dependency\img_20261201_18_30_39_915.jpg
+                // 路径是**相对的**（没有盘符），Absolute 对相对路径抛的正是同一个异常。
+                //
+                // 根子在于：这里根本不该用 Uri 去加载本地文件。
+                // 只要路径是从设置里拼出来的，就可能是相对路径、可能带目录遍历、
+                // 可能在不同工作目录下解析成不同地方 —— 而 Uri 对此非常挑剔。
+                //
+                // 改成直接开文件流读字节：
+                //   · 相对路径也没问题，FileStream 按当前工作目录解析，与 File.Copy 一致
+                //   · 不受 URI 转义规则影响（空格、中文、括号、# % 都不会再炸）
+                //   · 文件被占用时能明确告诉用户，而不是抛一个「格式无法确定」
+                BitmapImage bitmapImage;
+                try
+                {
+                    // 先归一成绝对路径：和 Copy 那一步用的是同一个相对基准，
+                    // 这样「复制到哪」和「从哪读」一定指向同一个文件。
+                    string fullPath = Path.GetFullPath(newFilePath);
+
+                    using (var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    {
+                        bitmapImage = new BitmapImage();
+                        bitmapImage.BeginInit();
+                        bitmapImage.StreamSource = fs;
+                        bitmapImage.CacheOption = BitmapCacheOption.OnLoad;
+                        bitmapImage.EndInit();
+                    }
+                    // 流已经读完（OnLoad），可以释放；位图不依赖它了。
+                    bitmapImage.Freeze();
+                }
+                catch (Exception ex)
+                {
+                    // 走到这里说明这个文件 WPF 读不了（不支持的扩展名 / 文件损坏 /
+                    // 磁盘上那份刚写完还没刷完）。记下路径和异常类型，然后告诉用户。
+                    LogHelper.WriteLogToFile(
+                        $"插入图片失败：无法加载 {newFilePath}（扩展名 {fileExtension}）: " +
+                        $"{ex.GetType().Name}: {ex.Message}",
+                        LogHelper.LogType.Error);
+
+                    // 把刚复制出来的那份删掉：用户没插进去，留着只是垃圾。
+                    try { File.Delete(newFilePath); } catch { }
+
+                    // 注意不要复用 Main_PDF_InsertFailed —— 那是 PDF 的文案，
+                    // 导入图片失败却提示「插入 PDF 失败」，班测直接报上来了（2026-12-01）。
+                    ShowNotification("插入图片失败：" + ex.Message);
+                    return null;
+                }
 
                 int width = bitmapImage.PixelWidth;
                 int height = bitmapImage.PixelHeight;
