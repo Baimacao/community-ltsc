@@ -1362,4 +1362,71 @@ diff 批次里的 COMMIT 数    544
 | 12-01 第五遍 | 545 条按文件数排序 | 6 条功能缺失 |
 | **12-01 第六遍** | **544 条全部读 diff** | **完整分类 + 4 条新功能（液态玻璃/多选/Shift吸附/选择框抑制）** |
 
-**总计：约 20 个缺失模块、约 8000+ 行代码、5 条具体缺陷、4 条行为待决策。**
+**总计：23 个缺失模块 / 9092 行，外加三个大子系统约 8000 行，
+合计缺口约 1.4 万行量级；5 条具体缺陷、4 条行为待决策。**
+
+---
+
+# 十五、全部缺失模块的行数清单（目标要求的最后一项）
+
+23 个独立模块，上游合计 **9092 行**。逐个核对过我们仓库里没有对应实现：
+
+| # | 模块 | 上游行数 | 我们的状态 | 优先级 |
+|---|---|---|---|---|
+| 1 | `MW_BoardRoaming.cs` 白板漫游 | 1096 | 无（`grep Roaming`=0）| 中 |
+| 2 | `RealtimeInkPerformanceMonitor.cs` 实时墨迹性能监测 | 903 | 无 | 低 |
+| 3 | `MemoryBreakdownHelper.cs` 内存占用分解 | 773 | 无 | 低 |
+| 4 | `DocumentScanEnhancer.cs` 文档扫描增强 | 522 | 无 | 中（展台）|
+| 5 | `WetInkOverlayWindow.cs` 湿墨迹覆盖窗 | 510 | 无 | 高（配合 WinRT）|
+| 6 | `MW_IdleMiniBar.cs` 空闲 MiniBar | 496 | 无（`grep MiniBar`=0）| 中 |
+| 7 | `RealtimeInkFrameScheduler.cs` 墨迹帧调度 | 474 | 无 | 低 |
+| 8 | `WinRTInkHost.cs` WinRT 墨迹宿主 | 466 | 无 | 高 |
+| 9 | `MessageBoxHelper.cs` 统一消息框 | 429 | 无 | 低 |
+| 10 | `MW_PalmEraser.cs` 手掌擦控制 | 422 | 无 | 中 |
+| 11 | `MW_WhiteboardTipsAutoHide.cs` 提示自动隐藏 | 382 | 半缺（有设置页无逻辑）| 低 |
+| 12 | `RenderPacingController.cs` 渲染节拍 | 328 | 无 | 低 |
+| 13 | `GlobalFontHelper.cs` 全局字体 | 294 | 无 | 低 |
+| 14 | `RenderFrameRateMonitor.cs` 帧率监控 | 269 | 无 | 低 |
+| 15 | `PPTThumbnailDiskCache.cs` 缩略图磁盘缓存 | 256 | 无（只有内存）| 中 |
+| 16 | `TouchpadManipulation.cs` 触控板手势 | 256 | 无 | 中 |
+| 17 | `PopupOverflowRoom.cs` 弹窗溢出留白 | 255 | 无 | 低 |
+| 18 | `TouchCalibrationSession.cs` 触摸校准 | 251 | 无 | 中 |
+| 19 | `NameRosterManager.cs` 点名名单 | 192 | 无 | 低 |
+| 20 | `MW_UndoLongPressClear.cs` 长按撤销清屏 | 158 | 无（`grep UndoLongPress`=0）| 低 |
+| 21 | `PPTPageKeyHook.cs` PPT 页码钩子 | 153 | **有等价**（`LowLevelKeyboardHook` + `PresenterKeyAdapter`）| — |
+| 22 | `ScreenshotImageSaveHelper.cs` 截图统一入口 | 118 | 半缺（只有 PPT 面板内局部实现）| 中 |
+| 23 | `PalmContactGroupTracker.cs` 手掌擦位置分组 | 89 | 无（纯面积判定）| 中 |
+
+**另有三个大子系统单独统计**（不在上表内）：
+
+| 子系统 | 上游行数 |
+|---|---|
+| UInk 1.1（10 个提交，含读写器/映射/撤回语义/资源包）| 未细算，文件级约 3000+ |
+| 液态玻璃浮动栏 | 1797 |
+| 视频展台核心服务 | 3082 |
+
+**合计缺口约 1.4 万行量级。**
+
+## 15.1 按优先级归并
+
+### 高（影响核心体验或已知有 bug）
+
+1. **选择框抑制用 Opacity**（`ccf4cd3c`）—— 可能直接解决套索失效，改动极小
+2. **PPT 四角按钮跟随全局设置**（`4887c5ff`）—— 设置不生效
+3. **浮动栏折叠算任务栏高度**（`a569dade`）—— 藏到任务栏后面
+4. **WinRT 墨迹方案**（`WinRTInkHost` + `WetInkOverlayWindow`，976 行）
+
+### 中（功能缺失但非阻塞）
+
+5. 视频展台（3082 行）
+6. UInk 1.1（保存格式升级，需迁移工具）
+7. 手掌擦位置分组（`MW_PalmEraser` + `PalmContactGroupTracker`，511 行）
+8. 白板漫游（1096 行）
+9. 多选协同变换 / Shift 吸附直线
+10. PPT 缩略图磁盘缓存、触控板手势、截图统一入口
+
+### 低（体验增强）
+
+11. 液态玻璃外观（1797 行）
+12. 空闲 MiniBar、长按撤销清屏、提示自动隐藏
+13. 各类性能监测与调试工具
