@@ -26,7 +26,12 @@ namespace Ink_Canvas.Windows.SettingsViews.Helpers
                 }
 
                 var path = App.RootPath + SettingsFileName;
-                ProcessProtectionManager.WithWriteAccess(path, () => File.WriteAllText(path, text));
+
+                // 原子写。原来是 File.WriteAllText —— 先截断再写，
+                // 中途被打断（磁盘满/杀软锁文件/退出保险丝超时强杀）就留下半截
+                // Settings.json，下次启动 JSON 解析失败，全部设置回到默认值。
+                // 用户看到的是「设置莫名其妙全没了」，而且没有任何日志说得清。
+                ProcessProtectionManager.WithWriteAccess(path, () => AtomicFile.WriteAllText(path, text));
 
                 // 写盘成功就必须同步更新启动缓存。
                 //

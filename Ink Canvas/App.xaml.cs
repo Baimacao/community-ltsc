@@ -41,6 +41,60 @@ namespace Ink_Canvas
         /// </summary>
         private const double ForceRestartAfterSeconds = 20.0;
 
+        /// <summary>
+        /// 退出保险丝：确认要退出后起一个后台计时，清理链在限定时间内没走完就强制结束进程。
+        ///
+        /// 解决的是「点了退出，窗口没了，任务管理器里还挂着一个同名进程」。
+        /// 成因不在退出逻辑本身，而在清理链上任何一环卡住：
+        ///   · 相机 / PPT COM 对象释放时对端已经没了 → 阻塞在 COM 调用上
+        ///   · 第三方插件的 Dispose 卡死
+        ///   · 网络盘不可达时某个文件操作一直等超时
+        /// 这些都没法在退出路径上一一设超时，所以统一给一条兜底。
+        ///
+        /// **只在确认要退出之后才装**（App_Exit 里），不在崩溃/被强杀路径上装：
+        /// 那两条路径本来就不走清理链，装了也没用，还会让「崩溃」和「主动退出」
+        /// 在日志里长得一样，事后分不清。
+        ///
+        /// 保险丝触发前，该写的文件已经通过 AtomicFile 原子写落地了，
+        /// 强杀不会留下半截配置 —— 见 Helpers/AtomicFile.cs。
+        /// </summary>
+        private static int _exitFuseArmed;
+
+        public static void ArmExitFuse(int timeoutMs = 12000)
+        {
+            // 只装一次。重复装会让先装的那根被后装的顶掉，超时时间失去意义。
+            if (Interlocked.Exchange(ref _exitFuseArmed, 1) != 0) return;
+
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    Thread.Sleep(timeoutMs);
+                    try
+                    {
+                        LogHelper.WriteLogToFile(
+                            $"App | 退出清理超过 {timeoutMs}ms 仍未完成，强制结束进程以消除残留",
+                            LogHelper.LogType.Warning);
+                        // 留一份痕迹给下次启动看：上次是被保险丝杀的，不是正常退出。
+                        WriteCrashLog($"退出清理超时（{timeoutMs}ms），保险丝强制结束进程", CrashLogKind.Exit);
+                    }
+                    catch { }
+                    Environment.Exit(0);
+                }
+                catch
+                {
+                    // 退出期不再处理任何异常
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "ExitFuse"
+            };
+
+            thread.Start();
+            LogHelper.WriteLogToFile($"App | 已启动退出保险丝（{timeoutMs}ms）", LogHelper.LogType.Trace);
+        }
+
         public void ReleaseMutexForRestart()
         {
             try
@@ -1079,6 +1133,22 @@ namespace Ink_Canvas
                 return;
             }
 
+            // 退出保险丝的自检子进程（只给冒烟测试用，正常启动走不到）。
+            //
+            // 装一根 800ms 的保险丝，然后故意睡 30 秒 —— 如果保险丝真的生效，
+            // 进程会在约 1 秒内被强杀；没生效就会一直活到被父进程 Kill。
+            // 这样验的是「保险丝真的会结束进程」，不是「方法存在」。
+            if (e.Args.Contains("--fuse-probe"))
+            {
+                LogHelper.WriteLogToFile("App | [fuse-probe] 装 800ms 保险丝后故意长时间不退出");
+                ArmExitFuse(800);
+                Thread.Sleep(30000);
+                // 保险丝没生效才会走到这里
+                LogHelper.WriteLogToFile("App | [fuse-probe] !! 30 秒后仍未退出 —— 保险丝没生效",
+                    LogHelper.LogType.Error);
+                Environment.Exit(3);
+            }
+
             if (e.Args.Contains("--check-oobe-preset"))
             {
                 _ = Task.Delay(4000).ContinueWith(_ =>
@@ -1631,6 +1701,10 @@ namespace Ink_Canvas
             // 托盘图标必须显式 Dispose 才会发 NIM_DELETE，否则正常退出也会留下幽灵图标。
             // 放在最前面：后面的清理链任何一环卡住，图标也已经收掉了。
             DisposeTrayIconSafely();
+
+            // 装保险丝：从这里往下都是清理链，任何一环卡住都会留下幽灵进程。
+            // 放在托盘图标之后 —— 图标收掉是视觉上最要紧的一步，不能被计时抢在前面。
+            ArmExitFuse();
 
             try { heartbeatTimer?.Stop(); } catch { }
             try { watchdogTimer?.Change(Timeout.Infinite, Timeout.Infinite); watchdogTimer?.Dispose(); } catch { }

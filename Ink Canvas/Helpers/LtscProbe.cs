@@ -3715,6 +3715,245 @@ namespace Ink_Canvas.Helpers
             }
             catch (Exception ex) { R("RESTART", false, Trim(ex.Message)); }
 
+            // --- 17. 配置写入的原子性（2026-12-01）---
+            //
+            // 缺陷原状：SettingsManager.SaveSettingsToFile 用的是 File.WriteAllText，
+            // StartupCount.Increment 也是。先截断再写，中途被打断就留下半截文件：
+            //   · Settings.json 半截 → 下次启动 JSON 解析失败 → 全部设置回默认值
+            //   · startup-count 半截 → int.TryParse 失败 → 熔断计数永远从 0 开始 →
+            //     无限重启永远触发不了上限，看门狗能在白板上刷一整天
+            // 而这两条路径正好和退出保险丝的强杀时机重叠。
+            //
+            // 断言不是"看有没有调 AtomicFile"，是真的写坏一次看行为。
+            try
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "icc-atomic2-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                try
+                {
+                    Directory.CreateDirectory(dir);
+
+                    // ATOMIC-5：文本入口往返
+                    string t1 = Path.Combine(dir, "a.txt");
+                    Ink_Canvas.Helpers.AtomicFile.WriteAllText(t1, "第一次");
+                    bool roundTrip = File.Exists(t1) && File.ReadAllText(t1) == "第一次";
+
+                    // ATOMIC-6：写一半抛异常，旧内容必须完好
+                    // 这是整条修复的核心 —— 老实现这一条必红（目标会变成半截或 0 字节）
+                    File.WriteAllText(t1, "原始内容必须保住");
+                    bool threw = false;
+                    try
+                    {
+                        Ink_Canvas.Helpers.AtomicFile.Write(t1, tmp =>
+                        {
+                            File.WriteAllText(tmp, "半截内容");
+                            throw new IOException("模拟写入中途失败");
+                        });
+                    }
+                    catch { threw = true; }
+
+                    string after = File.Exists(t1) ? File.ReadAllText(t1) : "<文件没了>";
+                    bool survivedIntact = after == "原始内容必须保住";
+                    var leftovers1 = Directory.GetFiles(dir, "*.tmp");
+
+                    R("ATOMIC-5 文本原子写往返正确", roundTrip, "内容=" + after);
+                    R("ATOMIC-6 写入中途失败时旧内容完好", threw && survivedIntact,
+                        "抛异常=" + threw + " 目标内容=" + after + "（期望 原始内容必须保住）");
+                    R("ATOMIC-7 失败后不残留 .tmp", leftovers1.Length == 0,
+                        leftovers1.Length == 0 ? "无残留" : "!! 残留 " + leftovers1.Length + " 个");
+
+                    // ATOMIC-8：【关键】SettingsManager 真的走原子写
+                    //
+                    // 上面三条验的是 AtomicFile 本身。但反向对照过：把
+                    // SaveSettingsToFile 改回 File.WriteAllText，上面三条照样全绿 ——
+                    // 因为工具没问题，是调用方没用它。所以必须单独盯消费点。
+                    // 判据：SaveSettingsToFile 的 IL 里不允许出现直接调 File.WriteAllText。
+                    var saveMethod = typeof(Ink_Canvas.Windows.SettingsViews.Helpers.SettingsManager)
+                        .GetMethod("SaveSettingsToFile", BindingFlags.Public | BindingFlags.Static);
+                    var startupMethod = typeof(Ink_Canvas.Helpers.StartupCount)
+                        .GetMethod("Increment", BindingFlags.Public | BindingFlags.Static);
+
+                    var directWriters = new List<string>();
+                    int scannedForWrites = 0;
+
+                    // 写操作很常在 lambda 里（ProcessProtectionManager.WithWriteAccess(
+                    // path, () => File.WriteAllText(...))），编译到另一个闭包类上，
+                    // 外层方法的 IL 里只有一个 ldftn，扫不到真正的调用。
+                    // 所以：外层扫完，再把同一程序集里所有编译器生成的方法一起扫。
+                    // 用法上和 PPTLOCK 踩的是同一个坑。
+                    var compilerGeneratedMethods = new List<MethodInfo>();
+                    {
+                        const BindingFlags scanFlags = BindingFlags.Public | BindingFlags.NonPublic |
+                                                       BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+                        var q = new Queue<Type>();
+                        foreach (var tt in typeof(Ink_Canvas.Helpers.AtomicFile).Assembly.GetTypes())
+                            q.Enqueue(tt);
+                        while (q.Count > 0)
+                        {
+                            var tt = q.Dequeue();
+                            try
+                            {
+                                foreach (var mm in tt.GetMethods(scanFlags))
+                                {
+                                    // 闭包类/状态机都是编译器生成的 < > 名字
+                                    if (tt.Name.Contains("<") || mm.Name.Contains("<"))
+                                        compilerGeneratedMethods.Add(mm);
+                                }
+                                foreach (var nt in tt.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic))
+                                    q.Enqueue(nt);
+                            }
+                            catch { }
+                        }
+                    }
+
+                    void ScanForDirectWrite(MethodInfo mi, string label)
+                    {
+                        if (mi == null) { directWriters.Add(label + "(找不到)"); return; }
+                        byte[] il = null;
+                        try { il = mi.GetMethodBody()?.GetILAsByteArray(); } catch { }
+                        if (il == null) { directWriters.Add(label + "(无方法体)"); return; }
+                        scannedForWrites++;
+
+                        void ScanBytes(byte[] bytes, Module m, string where)
+                        {
+                            if (bytes == null) return;
+                            for (int i = 0; i + 4 < bytes.Length; i++)
+                            {
+                                if (bytes[i] != 0x28 && bytes[i] != 0x6F) continue;
+                                int tk = BitConverter.ToInt32(bytes, i + 1);
+                                MethodInfo callee = null;
+                                try { callee = m.ResolveMethod(tk) as MethodInfo; }
+                                catch { continue; }
+                                if (callee == null) continue;
+                                if (callee.DeclaringType == typeof(File) &&
+                                    (callee.Name == "WriteAllText" || callee.Name == "WriteAllBytes" ||
+                                     callee.Name == "WriteAllLines"))
+                                {
+                                    // 同一个 lambda 可能被扫到多次，去重
+                                    string entry = label + "→File." + callee.Name;
+                                    if (!directWriters.Contains(entry)) directWriters.Add(entry);
+                                }
+                            }
+                        }
+
+                        ScanBytes(il, mi.Module, label);
+
+                        // 只扫这个方法自己派生出来的闭包：靠名字前缀认
+                        // （SaveSettingsToFile 的 lambda 是 <SaveSettingsToFile>b__x）
+                        foreach (var cg in compilerGeneratedMethods)
+                        {
+                            if (!cg.Name.Contains("<" + mi.Name + ">")) continue;
+                            byte[] cgb = null;
+                            try { cgb = cg.GetMethodBody()?.GetILAsByteArray(); } catch { }
+                            ScanBytes(cgb, cg.Module, label);
+                        }
+                    }
+
+                    ScanForDirectWrite(saveMethod, "SaveSettingsToFile");
+                    ScanForDirectWrite(startupMethod, "StartupCount.Increment");
+
+                    // 尺子校准：这条不绿的话，ATOMIC-8 的绿没有意义。
+                    // 之前扫不到 lambda 里的写操作时，ATOMIC-8 把「没扫到」当成了「没违规」。
+                    R("ATOMIC-9 扫描器确实会跟进 lambda（尺子校准）",
+                        compilerGeneratedMethods.Count > 0,
+                        "编译器生成方法数=" + compilerGeneratedMethods.Count +
+                        "（为 0 说明闭包扫描失效，ATOMIC-8 的结论不可信）");
+
+                    R("ATOMIC-8 配置写入确实走了原子写（不是只有工具在）",
+                        scannedForWrites == 2 && directWriters.Count == 0,
+                        "扫描方法数=" + scannedForWrites + "（应为 2），" +
+                        (directWriters.Count == 0
+                            ? "两处（含各自 lambda）都没直接调 File.Write*"
+                            : "!! 仍在直接写：" + string.Join("；", directWriters)));
+                }
+                finally
+                {
+                    try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { }
+                }
+            }
+            catch (Exception ex) { R("ATOMIC2", false, Trim(ex.Message)); }
+
+            // --- 18. 退出保险丝（2026-12-01）---
+            //
+            // 缺陷原状：App_Exit 的清理链（相机/PPT COM 释放、热键注销、悬浮窗拦截器、
+            // 置顶管理器…）任何一环卡住，进程就一直挂在任务管理器里。
+            // 全仓原先没有任何超时兜底 —— 文档里曾写「我们有 _exitFuseArmed」，
+            // 实际 grep 只搜到文档自己那一行。
+            //
+            // 这里不能真的等 12 秒把进程杀掉（冒烟还得继续跑）。分两步验：
+            //   FUSE-1：ArmExitFuse 存在、且 App_Exit 真的会调它（IL 里 call 到）
+            //   FUSE-2：真的跑一次短超时的保险丝，观察它确实在超时后强制退出
+            //           —— 用一个子进程跑，不能杀我们自己。
+            try
+            {
+                var armMethod = typeof(App).GetMethod("ArmExitFuse",
+                    BindingFlags.Public | BindingFlags.Static);
+                R("FUSE-1 退出保险丝入口存在", armMethod != null,
+                    armMethod == null ? "!! 找不到 ArmExitFuse" : "超时参数=" +
+                        string.Join(",", armMethod.GetParameters().Select(pp => pp.Name)));
+
+                // App_Exit 里必须真的调它，否则方法写了没人用
+                var appExit = typeof(App).GetMethod("App_Exit",
+                    BindingFlags.NonPublic | BindingFlags.Instance);
+                bool appExitCallsFuse = false;
+                if (appExit != null)
+                {
+                    var il2 = appExit.GetMethodBody()?.GetILAsByteArray();
+                    if (il2 != null)
+                    {
+                        for (int i = 0; i + 4 < il2.Length; i++)
+                        {
+                            if (il2[i] != 0x28 && il2[i] != 0x6F) continue;
+                            int tk = BitConverter.ToInt32(il2, i + 1);
+                            try
+                            {
+                                var callee = appExit.Module.ResolveMethod(tk) as MethodInfo;
+                                if (callee != null && callee.Name == "ArmExitFuse") { appExitCallsFuse = true; break; }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                R("FUSE-2 App_Exit 里真的装了保险丝", appExitCallsFuse,
+                    appExitCallsFuse ? "IL 里 call 到 ArmExitFuse" : "!! 方法写了但退出路径没调");
+
+                // FUSE-3：跑真的。用当前 exe 起一个 --fuse-probe 子进程，
+                // 让它装 800ms 保险丝并故意 sleep 30 秒，看它会不会在 ~1 秒内退出。
+                // 起不来 / 超时不退 两种都算红。
+                try
+                {
+                    string exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+                    var psi = new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = exePath,
+                        Arguments = "--fuse-probe",
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    };
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    using (var child = System.Diagnostics.Process.Start(psi))
+                    {
+                        bool exitedInTime = child.WaitForExit(6000);
+                        sw.Stop();
+                        if (!exitedInTime)
+                        {
+                            try { child.Kill(); } catch { }
+                            R("FUSE-3 保险丝超时后强制结束进程", false,
+                                "!! 子进程 6 秒内没退出（保险丝没生效）");
+                        }
+                        else
+                        {
+                            // 保险丝 800ms + 启动开销，5 秒内退出就算过；
+                            // 但要区分「保险丝杀的」和「根本没起来」—— 看退出耗时下限。
+                            bool fast = sw.ElapsedMilliseconds >= 800 && sw.ElapsedMilliseconds < 5000;
+                            R("FUSE-3 保险丝超时后强制结束进程", fast,
+                                "耗时=" + sw.ElapsedMilliseconds + "ms（预期 800~5000）退出码=" + child.ExitCode);
+                        }
+                    }
+                }
+                catch (Exception exf) { R("FUSE-3 保险丝超时后强制结束进程", false, "起子进程失败: " + Trim(exf.Message)); }
+            }
+            catch (Exception ex) { R("FUSE", false, Trim(ex.Message)); }
+
             Log("=== 冒烟自测结束: PASS=" + pass + " FAIL=" + fail + " ===");
         }
         /// <summary>

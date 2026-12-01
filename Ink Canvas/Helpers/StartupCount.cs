@@ -30,7 +30,10 @@ namespace Ink_Canvas.Helpers
                 int count = GetCount() + 1;
                 try
                 {
-                    File.WriteAllText(CountFilePath, count.ToString());
+                    // 原子写：这个文件记的是「连续重启了几次」，熔断靠它。
+                    // 半截写入会让 int.TryParse 失败 → GetCount() 返回 0 →
+                    // 无限重启永远触发不了上限，看门狗能在白板上刷一整天。
+                    AtomicFile.WriteAllText(CountFilePath, count.ToString());
                 }
                 catch (Exception ex) { Ink_Canvas.Helpers.LogHelper.WriteLogToFile("未处理的异常：" + ex.Message, Ink_Canvas.Helpers.LogHelper.LogType.Warning); }
             }
