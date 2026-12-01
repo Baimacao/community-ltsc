@@ -93,6 +93,13 @@ namespace Ink_Canvas.Helpers
         private const int SW_SHOWNORMAL = 1;
         private const int SW_MINIMIZE = 6;
         private const int SW_RESTORE = 9;
+        /// <summary>
+        /// 强制最小化。和 SW_MINIMIZE 的区别是它**支持跨线程**应用：
+        /// 目标窗口所在线程卡住、不处理消息时，SW_MINIMIZE 的请求会一直排队，
+        /// 而 SW_FORCEMINIMIZE 会让系统直接动手。
+        /// 上游 e1d4abb0 用它作为隐藏失败后的最后手段。
+        /// </summary>
+        private const int SW_FORCEMINIMIZE = 11;
 
         private const int GWL_STYLE = -16;
         private const int GWL_EXSTYLE = -20;
@@ -102,6 +109,7 @@ namespace Ink_Canvas.Helpers
         private const uint SWP_NOMOVE = 0x0002;
         private const uint SWP_NOSIZE = 0x0001;
         private const uint SWP_NOZORDER = 0x0004;
+        private const uint SWP_NOACTIVATE = 0x0010;
         private const uint SWP_HIDEWINDOW = 0x0080;
         private const uint SWP_SHOWWINDOW = 0x0040;
 
@@ -1153,6 +1161,77 @@ namespace Ink_Canvas.Helpers
             return MatchesRulePrecise(windowInfo.Handle, rule);
         }
 
+        /// <summary>
+        /// 把窗口真正从用户视野里移走。
+        ///
+        /// 分三级，逐级加重：
+        ///   1. 重试 ShowWindow(SW_HIDE)：跨进程调用是异步的，一次不一定生效
+        ///   2. SetWindowPos 带 SWP_HIDEWINDOW：换一个 API 再试，绕过 ShowWindow 的异步
+        ///   3. SW_FORCEMINIMIZE：目标线程无响应时的最后手段
+        ///
+        /// 为什么不能用「IsWindowVisible == false」当唯一判据：
+        /// 被 SW_FORCEMINIMIZE 的窗口仍保留 WS_VISIBLE 位，
+        /// 明明已经最小化到任务栏了，IsWindowVisible 还返回 true。
+        /// 所以判断「用户看不看得见」要用 IsWindowVisibleToUser。
+        /// </summary>
+        private void HideWindowToUser(IntPtr hWnd)
+        {
+            const int maxAttempts = 3;
+            const int retryDelayMs = 50;
+
+            for (int attempt = 0; attempt < maxAttempts; attempt++)
+            {
+                try { ShowWindow(hWnd, SW_HIDE); } catch { }
+                if (!IsWindowVisible(hWnd)) return;
+
+                try
+                {
+                    SetWindowPos(hWnd, IntPtr.Zero, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+                }
+                catch { }
+                if (!IsWindowVisible(hWnd)) return;
+
+                if (attempt < maxAttempts - 1)
+                {
+                    try { System.Threading.Thread.Sleep(retryDelayMs); } catch { }
+                }
+            }
+
+            // 还可见：目标线程可能无响应。强制最小化再隐藏。
+            if (IsWindowVisibleToUser(hWnd))
+            {
+                try { ShowWindow(hWnd, SW_FORCEMINIMIZE); } catch { }
+                if (IsIconic(hWnd))
+                {
+                    try { ShowWindow(hWnd, SW_HIDE); } catch { }
+                }
+            }
+
+            if (IsWindowVisibleToUser(hWnd))
+            {
+                LogHelper.WriteLogToFile(
+                    $"悬浮窗拦截：句柄 0x{hWnd.ToInt64():X} 仍然对用户可见，" +
+                    "已用尽隐藏/最小化手段。",
+                    LogHelper.LogType.Warning);
+            }
+        }
+
+        /// <summary>
+        /// 窗口是否真的暴露给用户：需 WS_VISIBLE 且未被最小化。
+        /// </summary>
+        private static bool IsWindowVisibleToUser(IntPtr hWnd)
+        {
+            try
+            {
+                return IsWindowVisible(hWnd) && !IsIconic(hWnd);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private void InterceptWindow(IntPtr hWnd, InterceptRule rule)
         {
             try
@@ -1166,8 +1245,24 @@ namespace Ink_Canvas.Helpers
                     return;
                 }
 
-                // 直接隐藏窗口，不发送关闭消息
-                ShowWindow(hWnd, SW_HIDE);
+                // 隐藏窗口，不发送关闭消息。
+                //
+                // LTSC（2026-12-01，路线 A：只拿上游实测结论，不换 CsWin32 依赖）：
+                //
+                // 原来只有一行 ShowWindow(SW_HIDE)。上游 e1d4abb0 实测下来的两条：
+                //
+                //   1. 部分悬浮窗（希沃白板5 的 WPF 悬浮窗）在**跨进程**调用 ShowWindow
+                //      时是异步处理的，单次调用后立刻查 IsWindowVisible 仍是 true。
+                //      所以必须重试，而且要给它一点时间。
+                //
+                //   2. 如果目标窗口所在线程无响应，ShowWindow 的隐藏请求根本完不成。
+                //      SW_FORCEMINIMIZE 支持跨线程强制最小化，是最后手段 ——
+                //      把窗口弄下屏幕，退而求其次也算不可见。
+                //
+                // 注意：被 SW_FORCEMINIMIZE 处理过的窗口**仍然保留 WS_VISIBLE**，
+                // 所以判断「用户还看不看得见」必须同时看 IsIconic，
+                // 只看 IsWindowVisible 会把已经最小化的窗口当成还在显示。
+                HideWindowToUser(hWnd);
 
                 // 记录拦截的窗口
                 _interceptedWindows[hWnd] = rule.Type;

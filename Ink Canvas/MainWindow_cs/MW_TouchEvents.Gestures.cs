@@ -278,6 +278,36 @@ namespace Ink_Canvas
                 var touchPoint = e.GetTouchPoint(inkCanvas);
                 double boundWidth = GetTouchBoundWidth(e);
 
+                // LTSC（2026-12-01）：手掌擦的诊断埋点。
+                //
+                // 现在的手掌判定**只看接触面积**：boundWidth > BoundsWidth * 倍数。
+                // 而不少触摸屏报的面积恒为固定值、或者压根不报 ——
+                // 在那类屏上这条判据要么永远不触发、要么把正常手指当手掌。
+                //
+                // 要不要改成上游那种「按位置分组（3 个触点 200ms 内聚在一起）」，
+                // 取决于班上的屏到底报不报真实面积。这件事无法在开发机上推断，
+                // 只能实测。
+                //
+                // 所以这里只记录、不改变任何判定：把每次触摸按下时读到的
+                // 面积值和各项阈值一起写进日志。老师上完一节课，日志里就有
+                // 几十上百个样本 —— 面积是恒定的还是一个范围，一眼能看出来。
+                //
+                // 注意：这段只写日志，不参与判定，出错也不能影响书写。
+                try
+                {
+                    double eraserThreshold = Settings.Startup.IsEnableNibMode
+                        ? Settings.Advanced.NibModeBoundsWidthThresholdValue
+                        : Settings.Advanced.FingerModeBoundsWidthThresholdValue;
+                    double expected = BoundsWidth * Math.Max(1.0, eraserThreshold);
+                    LogHelper.WriteLogToFile(
+                        $"[手掌擦诊断] 实测面积={boundWidth:F2} 基准={BoundsWidth:F2} " +
+                        $"判定阈值={expected:F2} 触发={(boundWidth > BoundsWidth)} " +
+                        $"指或掌={(boundWidth > expected ? "手掌" : "手指")} " +
+                        $"屏={(!Settings.Advanced.IsSpecialScreen ? "普通" : "特殊") } 倍率={Settings.Advanced.TouchMultiplier}",
+                        LogHelper.LogType.Trace);
+                }
+                catch { /* 诊断绝不能影响主流程 */ }
+
                 if ((Settings.Advanced.TouchMultiplier != 0 || !Settings.Advanced.IsSpecialScreen)
                     && (boundWidth > BoundsWidth))
                 {
