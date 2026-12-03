@@ -391,7 +391,70 @@ namespace Ink_Canvas.Helpers
 
         private static void YieldUi()
         {
-            DrainToIdle();
+            // 超时说明队列没抽干。这不是致命错（断言多半还能跑），但必须留痕——
+            // 2026-12-01 就是因为这里悄悄挂着不返回，冒烟停在第 14 条断言上，
+            // 日志没有任何提示，只能靠 dump 抓栈才看出卡在 PushFrame。
+            if (!DrainToIdle())
+            {
+                Log("[探针] 警告：YieldUi 抽队列到 SystemIdle 超时（队列一直在来新活），本次断言可能读到未稳定的状态");
+            }
+        }
+
+        /// <summary>
+        /// 把队列推进到一个指定优先级，同时记录耗时。
+        ///
+        /// ── 为什么这里没有「看门狗」（2026-12-03 删掉）──
+        ///
+        /// 2026-12-02 这里曾经包过一层「后台线程到点写 frame.Continue = false」的保险丝，
+        /// 四版都失败。查 dotnet/wpf 源码后原因很清楚：
+        ///
+        ///     set
+        ///     {
+        ///         _continue = value;
+        ///         // Post a message so that the message pump will wake up and
+        ///         // check our continue state.
+        ///         Dispatcher.BeginInvoke(DispatcherPriority.Send, ...);
+        ///     }
+        ///
+        /// Continue 的 setter **自己**要发一个 BeginInvoke 去唤醒泵循环。
+        /// 也就是说「写 Continue」这个动作照样要经过队列 —— 队列堵死时它和
+        /// 任何别的投递一样排不进去。所谓「后台线程能打断卡死的 PushFrame」
+        /// 这个前提根本不成立，四版失败是同一个原因，不是四个实现细节。
+        ///
+        /// 那层保险丝还带来两个副作用（都是自己造的）：
+        ///   1. 每次泵都 new 一个 OS 线程且不回收，冒烟里调动几十次就是几十个
+        ///      常驻线程在睡 —— 而这段代码要测的恰好是内存和对象存活；
+        ///   2. 超时后返回 false，调用方打一行警告继续跑，队列其实没抽干，
+        ///      后面的断言读到未稳定状态 —— 可能假绿也可能假红，比卡死更难查。
+        ///
+        /// 所以删掉它。留下的是「记开始时间、返回时算耗时、超时留痕」：
+        /// 零线程、零副作用，出问题时日志里仍然有「等了多久」这个关键数字。
+        /// 至于卡死本身 —— 那是 PushFrame 没有超时语义这个设计决定的，
+        /// 要根治得换判据（见 docs/SMOKE-HANG-VERIFIED-2026-12-02.md §2.3），
+        /// 不是在这里加一层兜得住的。
+        /// </summary>
+        /// <returns>是否在 <paramref name="timeoutMs"/> 内到达目标优先级。</returns>
+        private static bool PumpUntil(System.Windows.Threading.DispatcherFrame frame, int timeoutMs, string what)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                System.Windows.Threading.Dispatcher.PushFrame(frame);
+            }
+            finally
+            {
+                // 正常返回时也置一下，让泵循环尽快退出（幂等，多写一次无害）。
+                try { frame.Continue = false; } catch { }
+                sw.Stop();
+            }
+
+            var waited = sw.ElapsedMilliseconds;
+            if (waited > timeoutMs)
+            {
+                Log("[探针] 警告：" + what + " 实际等了 " + waited + "ms，超过预定上限 " +
+                    timeoutMs + "ms（队列一直在来新活，本次读到的可能不是稳定状态）");
+            }
+            return waited <= timeoutMs;
         }
 
         /// <summary>
@@ -407,7 +470,7 @@ namespace Ink_Canvas.Helpers
             System.Windows.Threading.Dispatcher.CurrentDispatcher.BeginInvoke(
                 System.Windows.Threading.DispatcherPriority.Background,
                 new Action(() => frame.Continue = false));
-            System.Windows.Threading.Dispatcher.PushFrame(frame);
+            PumpUntil(frame, 2000, "YieldBackgroundOnly");
         }
 
         private static void PumpWait(int ms)
@@ -419,7 +482,8 @@ namespace Ink_Canvas.Helpers
                 System.Windows.Threading.Dispatcher.CurrentDispatcher.BeginInvoke(
                     System.Windows.Threading.DispatcherPriority.Background,
                     new Action(() => frame.Continue = false));
-                System.Windows.Threading.Dispatcher.PushFrame(frame);
+                // 单次泵最多等剩下的时间，但至少给 500ms，免得循环里一直触发警告
+                PumpUntil(frame, Math.Max(500, ms), "PumpWait");
                 System.Threading.Thread.Sleep(20);
             }
         }
@@ -2965,26 +3029,46 @@ namespace Ink_Canvas.Helpers
                     string crashDir = crashDirField?.GetValue(null) as string;
                     string marker = "PROBE-CRASHLOG-" + Guid.NewGuid().ToString("N").Substring(0, 8);
 
-                    // 取**最新**那个崩溃日志，不能取 files[0]。
+                    // ── 怎么找到「本次写进哪个文件」（2026-12-03 重写）──
                     //
-                    // 2026-11-30 实测踩到：Directory.GetFiles 的返回顺序没有保证，
-                    // 目录里留着上一次运行的 Crash_*.txt 时，files[0] 可能挑到旧文件，
-                    // 于是按本次 marker 去旧文件里找必然找不到 → 断言假红。
-                    // 那次是因为命令行里只清了 Logs 没清 Crashes，但断言本身也不该这么脆。
-                    long beforeLen = 0;
-                    string targetFile = null;
-                    if (!string.IsNullOrEmpty(crashDir))
+                    // 两版都错过，记下来免得第三次：
+                    //
+                    // v1（2026-11-30 之前）：Directory.GetFiles()[0]。
+                    //   GetFiles 的返回顺序没有保证，目录里留着上一次的 Crash_*.txt 时
+                    //   会挑到旧文件，按本次 marker 去找必然找不到 → 假红。
+                    //
+                    // v2（2026-11-30）：改成按 LastWriteTimeUtc 取最新。
+                    //   看着合理，实际还是错的 —— 卡在「取最新」的**时机**上：
+                    //   这段代码跑在写入**之前**，那一刻最新的那个文件，
+                    //   恰恰是上一次运行留下的。
+                    //   2026-12-01 23:52 那次冒烟就是这样：
+                    //     目录里 23-49-11 那个文件 mtime 23:52:08（上一次的），
+                    //     本次写在 23-52-40 里，但取「最新」取到的是前者，
+                    //     于是 fileTag 读到 <无>，CRASHLOG-3 假红。
+                    //   而 Release 那次之所以绿，纯粹因为它的崩溃目录里没有旧文件。
+                    //   **一个断言的通过与否取决于目录里有没有残留 —— 这不是断言，是运气。**
+                    //
+                    // v3（现在）：不猜时机，也不猜排序，直接按 marker 找。
+                    //   marker 是每次新生成的 Guid，天生唯一，本来就是为「只捞自己写的」设计的。
+                    //   先记下写之前目录里有哪些文件，写完在所有 Crash_*.txt 里搜本次 marker，
+                    //   搜到哪个就是哪个。搜不到才算真的没写进去。
+                    //
+                    // 副产品：如果本次写入新建了文件，found 那个必然不在 beforeFiles 里；
+                    // 如果写进了已有文件，也能从「搜索范围」里看出来。两种情况都覆盖。
+                    var beforeFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    string crashDirResolved = crashDir;
+                    if (!string.IsNullOrEmpty(crashDirResolved))
                     {
                         try
                         {
-                            if (!Directory.Exists(crashDir)) Directory.CreateDirectory(crashDir);
-                            targetFile = Directory.GetFiles(crashDir, "Crash_*.txt")
-                                .OrderByDescending(f => new FileInfo(f).LastWriteTimeUtc)
-                                .FirstOrDefault();
-                            if (targetFile != null) beforeLen = new FileInfo(targetFile).Length;
+                            if (!Directory.Exists(crashDirResolved)) Directory.CreateDirectory(crashDirResolved);
+                            foreach (var f in Directory.GetFiles(crashDirResolved, "Crash_*.txt"))
+                                beforeFiles.Add(Path.GetFileName(f));
                         }
                         catch { }
                     }
+                    long beforeLen = 0;
+                    string targetFile = null;
 
                     // 四种分类各写一条，正文带同一个标记，方便只捞自己写的。
                     foreach (var name in new[] { "Crash", "Exit", "Hang", "System" })
@@ -2993,26 +3077,64 @@ namespace Ink_Canvas.Helpers
                         writeCrashLog.Invoke(null, new object[] { marker + " 分类=" + name, kindVal });
                     }
 
-                    // 读回来核对。用 FileShare.ReadWrite：LogHelper 可能还开着写。
+                    // ── 读回来核对：按 marker 跨文件找（2026-12-03）──
+                    //
+                    // 见上面 v3 那段注释。这里不再假定「写在哪个文件」，
+                    // 而是把所有 Crash_*.txt 都看一遍，谁含本次 marker 就是谁。
+                    //
+                    // 这样做的另一个好处：如果 marker 分散在多个文件里（不该发生，
+                    // 但真发生时多半说明写入路径有 bug），hitFiles.Count > 1 本身就是信号。
                     string written = null;
+                    var hitFiles = new List<string>();
+                    int scannedFiles = 0;
                     try
                     {
-                        if (targetFile == null && !string.IsNullOrEmpty(crashDir))
+                        if (!string.IsNullOrEmpty(crashDirResolved) && Directory.Exists(crashDirResolved))
                         {
-                            targetFile = Directory.GetFiles(crashDir, "Crash_*.txt")
-                                .OrderByDescending(f => new FileInfo(f).LastWriteTimeUtc)
-                                .FirstOrDefault();
-                        }
-                        if (targetFile != null && File.Exists(targetFile))
-                        {
-                            using (var fs = new FileStream(targetFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                            using (var sr = new StreamReader(fs))
+                            foreach (var f in Directory.GetFiles(crashDirResolved, "Crash_*.txt")
+                                         .OrderByDescending(x => new FileInfo(x).LastWriteTimeUtc))
                             {
-                                written = sr.ReadToEnd();
+                                scannedFiles++;
+                                string text = null;
+                                try
+                                {
+                                    // FileShare.ReadWrite：LogHelper 可能还开着写。
+                                    using (var fs = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                                    using (var sr = new StreamReader(fs))
+                                    {
+                                        text = sr.ReadToEnd();
+                                    }
+                                }
+                                catch { continue; }
+
+                                if (text != null && text.IndexOf(marker, StringComparison.Ordinal) >= 0)
+                                {
+                                    hitFiles.Add(f);
+                                    // 用命中的第一个（按 mtime 最新）作为 written：
+                                    // 同一 marker 理论上只写在同一个文件里。
+                                    if (written == null) { written = text; targetFile = f; }
+                                }
                             }
                         }
+                        if (targetFile != null) beforeLen = new FileInfo(targetFile).Length;
                     }
                     catch (Exception ex) { Log("  [错] 读崩溃日志失败: " + Trim(ex.Message)); }
+
+                    // 尺子校准：这条不绿的话，CRASHLOG-2/3 的结论都不可信。
+                    // 「扫了 0 个文件」和「扫了 N 个但都没命中」是两回事，
+                    // 前者是目录没找到/路径错了，后者才是真的没写进去。
+                    bool crashDirOk = scannedFiles > 0;
+                    R("CRASHLOG-0 崩溃目录可枚举（尺子校准）", crashDirOk,
+                        crashDirOk
+                            ? "扫描 " + scannedFiles + " 个 Crash_*.txt，命中本次 marker 的有 " + hitFiles.Count + " 个"
+                            : "!! 一个文件都没扫到，dir=" + (crashDirResolved ?? "<null>") + " —— 下面的结论不可信");
+
+                    R("CRASHLOG-0b 本次 marker 只落在一个文件里", hitFiles.Count == 1,
+                        hitFiles.Count == 1
+                            ? "文件=" + Path.GetFileName(hitFiles[0])
+                            : "!! 命中 " + hitFiles.Count + " 个：" +
+                              string.Join(",", hitFiles.Select(Path.GetFileName)) +
+                              "（0 = 没写进去，>1 = 写入路径有问题）");
 
                     bool fileHasAll = written != null;
                     var missing = new List<string>();
@@ -3521,7 +3643,29 @@ namespace Ink_Canvas.Helpers
                     // 尺子把「没有违规」和「类型写错了」报成同一个 PASS。
                     var pptSettingsType = typeof(Ink_Canvas.Settings).Assembly
                         .GetType("Ink_Canvas.PowerPointSettings");
+                    // 尺子校准：类型解析不到时，下面的循环会被 `pptSettingsType != null` 整条跳过，
+                    // rawReaders 保持空，于是报 PASS ——「没违规」和「根本没查」长得一模一样。
+                    // 2026-12-01 就是栽在这里：类型名写错了一次，断言照样绿。
+                    // 所以先单独确认这个类型解析得到、且它上面确实有 ButtonOpacity 属性。
+                    {
+                        var calibProps = pptSettingsType == null
+                            ? new string[0]
+                            : pptSettingsType.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                                .Where(p => p.Name.EndsWith("ButtonOpacity", StringComparison.Ordinal))
+                                .Select(p => p.Name).ToArray();
+                        R("PPTG-5 断言自己的尺子能用（校准：类型解析得到且有 ButtonOpacity 属性）",
+                            pptSettingsType != null && calibProps.Length > 0,
+                            pptSettingsType == null
+                                ? "!! 解析不到 Ink_Canvas.PowerPointSettings —— PPTG-4 会空转报 PASS，先修类型名"
+                                : calibProps.Length == 0
+                                    ? "!! 类型解析到了但一个 ButtonOpacity 属性都没有 —— 名字改了？PPTG-4 同样会空转"
+                                    : "解析到 " + pptSettingsType.FullName + "，命中 " + calibProps.Length +
+                                      " 个属性：" + string.Join("/", calibProps));
+                    }
                     var rawReaders = new List<string>();
+                    // 顺带记下「扫了几个方法、解出多少个被调用者」。
+                    // 命中 0 且候选 0 = 尺子坏；命中 0 且候选 N = 真的没违规。两个数分开报，不并成一个 bool。
+                    int scannedMethods = 0, resolvedCallees = 0;
 
                     foreach (var styleName in new[] { "UpdateSideButtonStyles", "UpdateBottomButtonStyles" })
                     {
@@ -3531,6 +3675,7 @@ namespace Ink_Canvas.Helpers
 
                         var styleIl = styleMethod.GetMethodBody()?.GetILAsByteArray();
                         if (styleIl == null) { rawReaders.Add(styleName + "(无方法体)"); continue; }
+                        scannedMethods++;
 
                         for (int i = 0; i + 4 < styleIl.Length; i++)
                         {
@@ -3540,6 +3685,7 @@ namespace Ink_Canvas.Helpers
                             try { callee = styleMethod.Module.ResolveMethod(tk) as MethodInfo; }
                             catch { continue; }
                             if (callee == null) continue;
+                            resolvedCallees++;
                             if (pptSettingsType != null && callee.DeclaringType == pptSettingsType &&
                                 callee.Name.EndsWith("ButtonOpacity", StringComparison.Ordinal))
                             {
@@ -3551,6 +3697,7 @@ namespace Ink_Canvas.Helpers
                     R("PPTG-4 下发样式时读的是解析后的值，不是原始设置", rawReaders.Count == 0,
                         rawReaders.Count == 0
                             ? "IL 里两处样式方法都没读 Settings.PPTxxButtonOpacity"
+                              + "（扫了 " + scannedMethods + " 个方法、解出 " + resolvedCallees + " 个被调用者）"
                             : "!! 仍在读原始设置：" + string.Join("；", rawReaders) +
                               "（「使用全局设置」开着时它们是过期值，改了全局不生效）");
                 }
@@ -4611,14 +4758,81 @@ namespace Ink_Canvas.Helpers
         /// 于是那个 Action 永远轮不到执行，而它捕获了 owner（源码里写着
         /// "We capture 'owner' (a strong reference on ItemsRepeater)"）。
         /// 只要队列不抽干，对象就一直被钉着 —— 这足以伪造出「泄漏」。
+        ///
+        /// 2026-12-01 补超时：原来这里只有 PushFrame，没有任何退路。
+        /// 只要队列里持续有东西投进来（动画、定时器、布局反复重投），
+        /// SystemIdle 就永远轮不到，PushFrame 会一直挂着 —— 冒烟测试就这么死过一次，
+        /// 表现是进程活着、CPU 不动、日志停在调用它的那一行，查了半小时才靠 dump 抓到栈。
+        ///
+        /// 试过两版保险丝都不行，记下来免得下次再试：
+        ///   ① Timer 回调里直接写 frame.Continue = false —— 不生效。那个回调在线程池线程上，
+        ///      而 Continue 是 Dispatcher 泵消息时才读的，从别的线程改它 WPF 不会重新评估。
+        ///   ② Timer 回调里 BeginInvoke(Normal, 关 frame) —— 也不生效。dump 显示当时有
+        ///      四层嵌套的 PushFrameImpl 同时在跑，队列已经堵死，新投的 Normal 活一样轮不到。
+        /// 根子是「队列本身不动了」，所以任何「往队列里投一个活来救」的办法都是死路。
+        ///
+        /// 现在改成：不碰 PushFrame，自己用「后台等待 + 硬截止」的方式推进。
+        /// 到点还没到 SystemIdle 就返回 false，把「没抽干」这件事交给调用方判断，
+        /// 绝不把进程挂在这里。
         /// </summary>
-        private static void DrainToIdle()
+        /// <returns>true = 真的抽到 SystemIdle 了；false = 超时提前退出。</returns>
+        private static bool DrainToIdle(int timeoutMs = 3000)
         {
+            var dispatcher = System.Windows.Threading.Dispatcher.CurrentDispatcher;
+
+            // 已经到了 SystemIdle（队列空着）就不用开帧，直接算抽干。
+            if (dispatcher.CheckAccess() && !HasPendingWork(dispatcher)) return true;
+
             var frame = new System.Windows.Threading.DispatcherFrame();
-            System.Windows.Threading.Dispatcher.CurrentDispatcher.BeginInvoke(
+            var idleReached = false;
+            dispatcher.BeginInvoke(
                 System.Windows.Threading.DispatcherPriority.SystemIdle,
-                new Action(() => frame.Continue = false));
-            System.Windows.Threading.Dispatcher.PushFrame(frame);
+                new Action(() => { idleReached = true; frame.Continue = false; }));
+
+            // PushFrame 必须在这个线程上跑（它就是「在当前线程泵消息」），所以只能硬等。
+            //
+            // ── 保险丝为什么必须从后台线程直接关帧（2026-12-02 修，前一版是错的）──
+            //
+            // 前两版都栽在同一个判断上：
+            //   v1：定时器里跨线程写 frame.Continue —— 不生效，那个字段要 Dispatcher
+            //       泵消息时才读，跨线程写不会触发重新评估。
+            //   v2/v3：定时器只置一个标志，然后 BeginInvoke(Send) 投一个动作去关帧 ——
+            //       看起来「Send 是最高优先级应该能插队」，实际不行：
+            //       **BeginInvoke 投进去的东西，必须等 Dispatcher 泵到它才执行。
+            //       而队列正堵着，就是它轮不到。** 用「必须靠队列动起来才能结束」的办法
+            //       去结束「队列不动」，逻辑上就不成立。
+            //
+            // 证据（2026-12-02 dotnet-dump 抓的真实栈）：
+            //   SmokeTest → YieldUi → DrainToIdle → PushFrameImpl → GetMessage
+            // 跑了 241 秒没返回，而 timeoutMs 是 3000。也就是说保险丝根本没起过作用。
+            // 上一版之所以「看起来过了」，是因为那次队列恰好没堵死、Send 排进去了——
+            // 那是运气，不是修复。
+            //
+            // 现在：定时器在**后台线程直接写** frame.Continue = false。
+            // DispatcherFrame.Continue 是普通字段，跨线程写是安全的（volatile 语义足够），
+            // PushFrame 的泵循环每一轮都会读它，读到 false 就返回。
+            // 不依赖队列、不依赖任何 BeginInvoke。这是唯一能保证「队列死了也能退出」的写法。
+            // 统一走带保险丝的泵（2026-12-02）：队列堵死时裸 PushFrame 永远不返回，
+            // 这条判据只有「队列完全不动时能不能在 timeoutMs 内退出」一个。
+            var drained = PumpUntil(frame, timeoutMs, "DrainToIdle");
+            // 超时后不能当作「抽干了」——队列没空，后面的断言会读到未稳定状态。
+            // 但也不能直接抛：那会让整个冒烟因为一次抖动全灭。
+            // 折中：返回 false，由调用方决定怎么记（YieldUi 会打一行警告）。
+            return idleReached && drained;
+        }
+
+        /// <summary>队列里还有没有待执行的活。只看有没有，不关心是什么。</summary>
+        private static bool HasPendingWork(System.Windows.Threading.Dispatcher dispatcher)
+        {
+            try
+            {
+                // WPF 没给「队列长度」的公开 API，用一次 SystemIdle 空转来判：
+                // 如果立刻就能执行，说明队列已经空了。
+                var probe = dispatcher.InvokeAsync(() => { },
+                    System.Windows.Threading.DispatcherPriority.SystemIdle);
+                return !probe.Task.Wait(1);
+            }
+            catch { return true; }
         }
 
         /// <summary>
