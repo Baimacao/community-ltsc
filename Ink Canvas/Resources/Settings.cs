@@ -1048,6 +1048,18 @@ namespace Ink_Canvas
         [JsonProperty("isVerbosePptLogEnabled")]
         public bool IsVerbosePptLogEnabled { get; set; } = false;
 
+        /// <summary>
+        /// 动画诊断日志。默认关闭。
+        ///
+        /// 打开后会把折叠/展开/面板动画/入场动画的状态变化点写进日志
+        /// （只记开始、结束、打断、异常，不记逐帧），每个来源每秒最多 8 条。
+        /// 用来回答「这次折叠到底动了几次、被谁打断、最后落在哪」这类问题。
+        ///
+        /// 注意：走 AnimationLog 而不是 LogHelper，因为后者每次要捕调用栈 + 查文件权限，
+        /// 放在动画路径上会掉帧。
+        /// </summary>
+        public bool IsAnimationLogEnabled { get; set; } = false;
+
         [JsonProperty("isDebugConsoleEnabled")]
         public bool IsDebugConsoleEnabled { get; set; } = false;
 

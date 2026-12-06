@@ -196,6 +196,7 @@ namespace Ink_Canvas
 
             // 走到这里才是真正要折叠。日志放在这，一次折叠只留一条。
             LogHelper.WriteLogToFile("[折叠] 开始（真正执行）", LogHelper.LogType.Event);
+            AnimationLog.Write("Fold", "开始折叠");
 
             await Dispatcher.InvokeAsync(() =>
             {
@@ -655,6 +656,9 @@ namespace Ink_Canvas
         private async void SidePannelMarginAnimation(int MarginFromEdge, bool isNoAnimation = false)
         {
             int thisVersion = ++_sidePanelAnimVersion;
+            AnimationLog.Write("SidePanel",
+                "开始 margin=" + MarginFromEdge + " 版本=" + thisVersion +
+                " 无动画=" + isNoAnimation);
 
             // LTSC C-4：isFloatingBarChangingHideMode 在这里、Fold/UnFold 里被置 true，
             // 但整条路径上只有一个复位点（本方法末尾）。两处会跳过它：
@@ -745,7 +749,11 @@ namespace Ink_Canvas
             var waitMs = (int)Math.Ceiling(_lastSidePanelAnimSeconds * 1000) + 50;
             if (waitMs > 0) await Task.Delay(waitMs);
 
-            if (_sidePanelAnimVersion != thisVersion) return;
+            if (_sidePanelAnimVersion != thisVersion)
+            {
+                AnimationLog.Write("SidePanel", "被新版本顶掉，放弃落地 v" + thisVersion);
+                return;
+            }
 
             await Dispatcher.InvokeAsync(() =>
             {
@@ -755,6 +763,7 @@ namespace Ink_Canvas
                     new Thickness(0, 0, MarginFromEdge, Settings.Appearance.QuickPanelBottomOffset));
 
                 if (MarginFromEdge == FoldedSideMargin) LeftSidePanel.Visibility = Visibility.Collapsed;
+                AnimationLog.Write("SidePanel", "落地完成 margin=" + MarginFromEdge + " v" + thisVersion);
             });
             }
             finally

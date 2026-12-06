@@ -260,6 +260,8 @@ namespace Ink_Canvas.Helpers
         {
             if (item == null) return;
 
+            AnimationLog.Write("IntroItem", "启动单工具项动画");
+
             item.Opacity = 0;
             SetSpacing(item, horizontal, StartSpacing);
 

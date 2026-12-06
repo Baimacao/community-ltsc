@@ -449,6 +449,10 @@ namespace Ink_Canvas
             DispatcherUnhandledException += App_DispatcherUnhandledException;
             StartHeartbeatMonitor();
 
+            // 动画诊断日志的开关跟着设置走。放这里是因为它只读一次设置、
+            // 之后 AnimationLog.Write 只判一个 bool，不进每帧路径。
+            Ink_Canvas.Helpers.AnimationLog.SyncFromSettings();
+
             // 初始化全局异常和进程结束处理
             InitializeCrashListeners();
 

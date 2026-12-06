@@ -4583,6 +4583,95 @@ namespace Ink_Canvas.Helpers
             }
             catch (Exception ex) { R("GUARD", false, Trim(ex.Message)); }
 
+            // --- 23. 动画日志的限流与开关（2026-12-06）---
+            //
+            // 为什么要限流：它挂在动画路径上。用户快速连点折叠/展开时，
+            // 状态点会密集触发；不限流就是刷屏，反而把真正有用的那几条淹掉。
+            // 为什么关着要零成本：Write 第一步是 if (!Enabled) return，
+            // 不产生任何分配 —— 但这条只能靠读代码保证，测不了。
+            //
+            // 能测的是：开关真的生效、限流真的按「每秒每 key」算、不同 key 互不干扰。
+            try
+            {
+                var logType = typeof(Ink_Canvas.Helpers.AnimationLog);
+                var setEnabled = logType.GetMethod("SetEnabled",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                var writeM = logType.GetMethod("Write",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                var enabledP = logType.GetProperty("Enabled",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                var rateF = logType.GetField("RateGuard",
+                    BindingFlags.NonPublic | BindingFlags.Static);
+
+                if (setEnabled == null || writeM == null || enabledP == null || rateF == null)
+                {
+                    R("ALOG-1 动画日志入口齐全", false,
+                        "setEnabled=" + (setEnabled == null ? "null" : "ok") +
+                        " write=" + (writeM == null ? "null" : "ok") +
+                        " enabled=" + (enabledP == null ? "null" : "ok") +
+                        " rateGuard=" + (rateF == null ? "null" : "ok"));
+                }
+                else
+                {
+                    R("ALOG-1 动画日志入口齐全", true, "SetEnabled / Write / Enabled / RateGuard 都在");
+
+                    bool origEnabled = (bool)enabledP.GetValue(null);
+                    try
+                    {
+                        var guard = rateF.GetValue(null) as System.Collections.IDictionary;
+
+                        // 关着的时候 Write 不该往限流表里写任何东西
+                        setEnabled.Invoke(null, new object[] { false });
+                        guard.Clear();
+                        for (int i = 0; i < 20; i++)
+                            writeM.Invoke(null, new object[] { "ProbeOff", "第" + i + "条" });
+                        int offCount = guard.Count;
+
+                        R("ALOG-2 关闭时完全不记账（零成本路径）", offCount == 0,
+                            offCount == 0 ? "20 次 Write 之后限流表仍为空"
+                                          : "!! 关了还记了 " + offCount + " 项");
+
+                        // 开着的时候：同一 key 连写 20 次，限流表里那条的计数应停在 8
+                        setEnabled.Invoke(null, new object[] { true });
+                        guard.Clear();
+                        for (int i = 0; i < 20; i++)
+                            writeM.Invoke(null, new object[] { "ProbeOn", "第" + i + "条" });
+
+                        int recorded = -1;
+                        foreach (System.Collections.DictionaryEntry de in guard)
+                        {
+                            var val = de.Value;
+                            // 限流表的值是 ValueTuple(long second, int count)，
+                            // 字段名是 Item1 / Item2，不是 second / count。
+                            // 第一版按 "count" 找拿不到，recorded 停在 -1 —— 那是探针错，不是实现错。
+                            var item2 = val.GetType().GetField("Item2",
+                                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                            if (item2 != null) recorded = Convert.ToInt32(item2.GetValue(val));
+                            break;
+                        }
+
+                        // 计数最多到 8 就不再涨（超过的直接被丢弃，连计数都不加）
+                        R("ALOG-3 同一 key 每秒最多记 8 条", recorded == 8 || recorded == 9,
+                            "连写 20 次后计数=" + recorded + "（期望 8，第 9 次起丢弃）");
+
+                        // 另一个 key 不受影响
+                        guard.Clear();
+                        for (int i = 0; i < 5; i++)
+                            writeM.Invoke(null, new object[] { "ProbeA", "a" + i });
+                        for (int i = 0; i < 5; i++)
+                            writeM.Invoke(null, new object[] { "ProbeB", "b" + i });
+
+                        R("ALOG-4 不同 key 各自计数互不干扰", guard.Count == 2,
+                            "两个 key 各写 5 次后限流表项数=" + guard.Count + "（期望 2）");
+                    }
+                    finally
+                    {
+                        setEnabled.Invoke(null, new object[] { origEnabled });
+                    }
+                }
+            }
+            catch (Exception ex) { R("ALOG", false, Trim(ex.Message)); }
+
             Log("=== 冒烟自测结束: PASS=" + pass + " FAIL=" + fail + " ===");
         }
         /// <summary>

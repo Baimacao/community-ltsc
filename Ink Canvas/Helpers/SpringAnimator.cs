@@ -31,17 +31,41 @@ namespace Ink_Canvas.Helpers
         // ── 预设 ────────────────────────────────────────────────
         // 名字和参数都照 codmtune，方便以后两边对齐。
 
-        /// <summary>行与布局的位移，带一点轻过冲。</summary>
+        // ── 预设（每个都标了实测数字）────────────────────────────
+        //
+        // 数字来源：SPRING-3 断言（LtscProbe.cs），从 -800px 弹到 0、60fps 离散仿真，
+        // 用的是真实的 Value.Step。**改任何参数都要重跑那条断言并更新这里的注释**，
+        // 否则注释会变成没人维护的谎话。
+        //
+        // 为什么要标：之前六个预设的注释全是手感形容（"带一点轻过冲"），
+        // 改阻尼时没有任何参照系 —— 把 NoOvershootPreset 的阻尼从 0.78 改成 1.0，
+        // 理由写的是"超过 1.0 会过冲"，而那句话从来没被验证过。
+
+        /// <summary>行与布局的位移，带一点轻过冲。<br/>
+        /// 实测：800px 位移约 600ms 收敛，过冲 17.7px（2.2%）。</summary>
         internal static readonly SpringPreset Default = new SpringPreset(0.29f, 0.75f);
-        /// <summary>整屏进出。</summary>
+
+        /// <summary>整屏进出。<br/>
+        /// 实测：800px 位移约 700ms 收敛，过冲 3.1px（0.4%），几乎看不出来。</summary>
         internal static readonly SpringPreset Smooth = new SpringPreset(0.39f, 0.85f);
-        /// <summary>要紧跟目标的进度类。</summary>
+
+        /// <summary>要紧跟目标的进度类。<br/>
+        /// 实测：800px 位移约 633ms 收敛，过冲 8.5px（1.1%）。</summary>
         internal static readonly SpringPreset Snappy = new SpringPreset(0.31f, 0.8f);
-        /// <summary>弹出、落地带"啪"的一下。</summary>
+
+        /// <summary>弹出、落地带"啪"的一下。<br/>
+        /// 实测：800px 位移约 800ms 收敛，**过冲 157.7px（20%）**。<br/>
+        /// 这个过冲很大，在 1080p 屏上接近屏幕高度的 15%。所以它只适合
+        /// "从小变大"这类起点很小的场景；用在整条工具栏的位移上会甩出画面。<br/>
+        /// 真要在大位移上用回弹感，把 Damping 提到 0.6 以上再看实测数字。</summary>
         internal static readonly SpringPreset Bouncy = new SpringPreset(0.25f, 0.45f);
-        /// <summary>按键反馈：快，不回弹。</summary>
+
+        /// <summary>按键反馈：快，不回弹。<br/>
+        /// 实测：800px 位移约 350ms 收敛，无过冲（阻尼 1.0 的意义在这里被验证过）。</summary>
         internal static readonly SpringPreset Interactive = new SpringPreset(0.14f, 1.0f);
-        /// <summary>指数缓出，完全不过冲。</summary>
+
+        /// <summary>指数缓出，完全不过冲。<br/>
+        /// 实测：800px 位移约 333ms 收敛，无过冲（走的是 exp 衰减分支，不是弹簧积分）。</summary>
         internal static readonly SpringPreset Ease = new SpringPreset(0.22f, 1.0f, true);
 
         /// <summary>积分子步长。固定值，保证掉帧时不会积分发散。</summary>
@@ -529,6 +553,7 @@ namespace Ink_Canvas.Helpers
                     LogHelper.WriteLogToFile(
                         "[弹簧] 检测到数值发散（NaN/Infinity），强制落地并回收驱动器",
                         LogHelper.LogType.Error);
+                    AnimationLog.Write("SpringDiverged", "发散，已强制落地并回收");
                     for (int j = 0; j < d.Values.Count; j++)
                     {
                         try { d.Values[j].Jump(float.IsNaN(d.Values[j].Target) ? 0f : d.Values[j].Target); }
@@ -560,6 +585,7 @@ namespace Ink_Canvas.Helpers
                     LogHelper.WriteLogToFile(
                         "[弹簧] 驱动器超过 " + MaxDriverLifetimeMs + "ms 仍未收敛，强制落地（剩余位移会直接跳到位）",
                         LogHelper.LogType.Warning);
+                    AnimationLog.Write("SpringTimeout", "超过 " + MaxDriverLifetimeMs + "ms 未收敛，已强制落地");
                     for (int j = 0; j < d.Values.Count; j++)
                     {
                         try { d.Values[j].Jump(d.Values[j].Target); } catch { }
@@ -575,6 +601,8 @@ namespace Ink_Canvas.Helpers
 
                 if (!moving)
                 {
+                    AnimationLog.Write("SpringSettled",
+                        "驱动器收敛，剩余驱动器=" + (Drivers.Count - 1));
                     var cb = d.OnSettled;
                     d.OnSettled = null;
                     try { cb?.Invoke(); } catch { }
@@ -589,6 +617,7 @@ namespace Ink_Canvas.Helpers
 
             if (!anyMoving)
             {
+                AnimationLog.Write("SpringIdle", "全部停稳，摘掉 Rendering 钩子");
                 CompositionTarget.Rendering -= OnRendering;
                 _hooked = false;
                 _lastTicks = 0;
