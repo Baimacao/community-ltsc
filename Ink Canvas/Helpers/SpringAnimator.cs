@@ -47,6 +47,20 @@ namespace Ink_Canvas.Helpers
         /// <summary>积分子步长。固定值，保证掉帧时不会积分发散。</summary>
         private const float SubStep = 1.0f / 240.0f;
 
+        /// <summary>
+        /// 单个驱动器的存活上限（毫秒）。到点强制落地。
+        ///
+        /// 为什么需要：弹簧正常几百毫秒就收敛。如果一个 Driver 活了 8 秒还没停，
+        /// 那不是「动画慢」，是数值或目标出了问题（发散、目标被反复改写、
+        /// 或者某个 Value 的 precision 太小导致永远差一点点）。
+        /// 这种时候让它继续挂在 CompositionTarget.Rendering 上只会持续烧 CPU，
+        /// 而且会让「动画跑完了没」这个判断永远为假。
+        ///
+        /// 取值 8000：比最慢的正常动画（入场动画约 2.4 秒）还宽 3 倍多，
+        /// 正常路径绝不会撞到，只有真出问题才触发。
+        /// </summary>
+        private const long MaxDriverLifetimeMs = 8000;
+
         /// <summary>单帧最多补多少子步，防止长时间挂起后一口气算几千步。</summary>
         private const int MaxSubStepsPerFrame = 240;
 
@@ -176,6 +190,23 @@ namespace Ink_Canvas.Helpers
             internal Action OnStep;
             internal Action OnSettled;
             internal bool IsDisposed;
+
+            /// <summary>
+            /// 这个驱动器的预期完成时间（Environment.TickCount64 毫秒）。
+            ///
+            /// 用途：兜底。弹簧正常情况下几百毫秒就收敛，但只要有任何一个 Value
+            /// 因为数值问题（发散、卡在极小步长、目标反复被改）迟迟不 settle，
+            /// 这个 Driver 就会一直挂在 Rendering 上，每帧回调一次，
+            /// 表现为「界面看起来正常但 CPU 一直涨」或者「动画永远不停」。
+            ///
+            /// 2026-12-06 那次冒烟卡死就是这么暴露出来的：入场动画的驱动器
+            /// 与 DrainToIdle 互相等，谁也停不下来。那次根子在 DrainToIdle，
+            /// 但也说明「驱动器没有上限」本身是个缺口。
+            /// </summary>
+            internal long DeadlineTicks;
+
+            /// <summary>是否已经因为超时被强制落地过（避免重复记日志）。</summary>
+            internal bool TimedOut;
         }
 
         private static readonly List<Driver> Drivers = new List<Driver>();
@@ -218,7 +249,15 @@ namespace Ink_Canvas.Helpers
                 return shared;
             }
 
-            var d = new Driver { OnStep = onStep, OnSettled = onSettled };
+            var d = new Driver
+            {
+                OnStep = onStep,
+                OnSettled = onSettled,
+                // 兜底上限：单个驱动器最多跑这么久。弹簧正常几百毫秒收敛，
+                // 8 秒是「明显不正常」的量级 —— 到点强制落地并留痕，
+                // 不让它无限挂在 Rendering 上。
+                DeadlineTicks = Environment.TickCount64 + MaxDriverLifetimeMs
+            };
             d.Values.AddRange(list);
             foreach (var v in list) v.Owner = d;
             Drivers.Add(d);
@@ -467,6 +506,42 @@ namespace Ink_Canvas.Helpers
                 var d = Drivers[i];
                 if (d.IsDisposed) { DetachOwner(d); Drivers.RemoveAt(i); continue; }
 
+                // ── 发散检测（2026-12-06）──
+                //
+                // 只要有一个 Value 出现 NaN / Infinity，整个驱动器立刻钉死。
+                // 不做的话，NaN 会在积分里一直传播下去（任何算术遇上 NaN 都是 NaN），
+                // 位置永远「不等于目标」，Step 永远返回 true —— 动画永远不停。
+                // 而 WPF 那边拿到 NaN 的 Transform 值会静默忽略，画面看着像"停住了"，
+                // 实际上每帧还在算。这种状态最难查。
+                bool diverged = false;
+                for (int j = 0; j < d.Values.Count; j++)
+                {
+                    var v = d.Values[j];
+                    if (float.IsNaN(v.Current) || float.IsInfinity(v.Current)
+                        || float.IsNaN(v.Target) || float.IsInfinity(v.Target))
+                    {
+                        diverged = true;
+                        break;
+                    }
+                }
+                if (diverged)
+                {
+                    LogHelper.WriteLogToFile(
+                        "[弹簧] 检测到数值发散（NaN/Infinity），强制落地并回收驱动器",
+                        LogHelper.LogType.Error);
+                    for (int j = 0; j < d.Values.Count; j++)
+                    {
+                        try { d.Values[j].Jump(float.IsNaN(d.Values[j].Target) ? 0f : d.Values[j].Target); }
+                        catch { }
+                    }
+                    var cbDiv = d.OnSettled;
+                    d.OnSettled = null;
+                    try { cbDiv?.Invoke(); } catch { }
+                    DetachOwner(d);
+                    Drivers.RemoveAt(i);
+                    continue;
+                }
+
                 bool moving = false;
                 for (int j = 0; j < d.Values.Count; j++)
                 {
@@ -474,6 +549,29 @@ namespace Ink_Canvas.Helpers
                 }
 
                 try { d.OnStep?.Invoke(); } catch { }
+
+                // ── 存活上限（2026-12-06）──
+                //
+                // 见 MaxDriverLifetimeMs 的注释。放在 OnStep 之后、settle 判断之前：
+                // 这一帧的视觉已经落地了，再决定要不要强制收尾，不会出现"跳一下"。
+                if (moving && !d.TimedOut && Environment.TickCount64 > d.DeadlineTicks)
+                {
+                    d.TimedOut = true;
+                    LogHelper.WriteLogToFile(
+                        "[弹簧] 驱动器超过 " + MaxDriverLifetimeMs + "ms 仍未收敛，强制落地（剩余位移会直接跳到位）",
+                        LogHelper.LogType.Warning);
+                    for (int j = 0; j < d.Values.Count; j++)
+                    {
+                        try { d.Values[j].Jump(d.Values[j].Target); } catch { }
+                    }
+                    try { d.OnStep?.Invoke(); } catch { }
+                    var cbTo = d.OnSettled;
+                    d.OnSettled = null;
+                    try { cbTo?.Invoke(); } catch { }
+                    DetachOwner(d);
+                    Drivers.RemoveAt(i);
+                    continue;
+                }
 
                 if (!moving)
                 {

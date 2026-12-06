@@ -4478,6 +4478,111 @@ namespace Ink_Canvas.Helpers
             }
             catch (Exception ex) { R("SPRING", false, Trim(ex.Message)); }
 
+            // --- 22. 弹簧驱动器的兜底（2026-12-06）---
+            //
+            // 背景：入场动画那次卡死最终查出来是 DrainToIdle 的活锁，
+            // 但复盘时发现另一个缺口 —— 驱动器本身没有上限。
+            // 只要有一个 Value 因数值问题（NaN 传播、目标反复被改写、precision 过小）
+            // 迟迟不 settle，这个 Driver 就永远挂在 CompositionTarget.Rendering 上：
+            // 每帧回调、持续烧 CPU，而且「动画跑完了没」这个判断永远为假。
+            //
+            // 补了两道：发散检测（NaN/Infinity 立刻钉死）+ 存活上限（8 秒强制落地）。
+            // 这一组用反射验它们真的在位、真的会触发。
+            try
+            {
+                var st = typeof(Ink_Canvas.Helpers.SpringAnimator);
+                var drvType = st.GetNestedType("Driver", BindingFlags.NonPublic | BindingFlags.Public);
+
+                if (drvType == null)
+                {
+                    R("GUARD-1 Driver 类型可访问", false, "找不到 Driver 嵌套类型");
+                }
+                else
+                {
+                    var deadlineF = drvType.GetField("DeadlineTicks",
+                        BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+                    var timeoutF = drvType.GetField("TimedOut",
+                        BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+                    var maxLifeF = st.GetField("MaxDriverLifetimeMs",
+                        BindingFlags.NonPublic | BindingFlags.Static);
+
+                    R("GUARD-1 Driver 带存活上限字段",
+                        deadlineF != null && timeoutF != null && maxLifeF != null,
+                        "DeadlineTicks=" + (deadlineF == null ? "null" : "ok") +
+                        " TimedOut=" + (timeoutF == null ? "null" : "ok") +
+                        " MaxDriverLifetimeMs=" + (maxLifeF == null ? "null" : "ok"));
+
+                    if (maxLifeF != null)
+                    {
+                        long maxLife = Convert.ToInt64(maxLifeF.GetValue(null));
+                        // 判据：上限要明显大于最慢的正常动画（入场约 2.4 秒），
+                        // 否则正常动画会被误杀。太小是 bug，太大等于没有。
+                        bool sane = maxLife >= 4000 && maxLife <= 20000;
+                        R("GUARD-2 存活上限取值合理（不小于正常动画 3 倍、不大于 20 秒）", sane,
+                            "MaxDriverLifetimeMs=" + maxLife + "ms（正常最慢动画约 2400ms）");
+                    }
+
+                    // 发散检测：直接构造一个 NaN 的 Value，走一次 OnRendering，
+                    // 看驱动器会不会被回收。这比读 IL 可靠。
+                    var valueType = st.GetNestedType("Value", BindingFlags.NonPublic | BindingFlags.Public);
+                    var renderingM = st.GetMethod("OnRendering",
+                        BindingFlags.NonPublic | BindingFlags.Static);
+                    var driversF = st.GetField("Drivers",
+                        BindingFlags.NonPublic | BindingFlags.Static);
+
+                    if (valueType != null && renderingM != null && driversF != null)
+                    {
+                        var vNaN = Activator.CreateInstance(valueType,
+                            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                            null, new object[] { 0f }, null);
+                        var setT = valueType.GetMethod("Set",
+                            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                        var jumpM = valueType.GetMethod("Jump",
+                            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                        var curP = valueType.GetProperty("Current",
+                            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+
+                        // 先把当前值弄成 NaN（模拟积分发散）
+                        jumpM.Invoke(vNaN, new object[] { float.NaN });
+                        setT.Invoke(vNaN, new object[] { 100f });
+
+                        bool isNaN = float.IsNaN((float)curP.GetValue(vNaN));
+                        R("GUARD-3 能构造出 NaN 的 Value（尺子校准）", isNaN,
+                            isNaN ? "当前值=NaN" : "!! 没能设成 NaN，下面那条不可信");
+
+                        int before = ((System.Collections.ICollection)driversF.GetValue(null)).Count;
+                        var driveM = st.GetMethod("Drive",
+                            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                        var arr = Array.CreateInstance(valueType, 1);
+                        arr.SetValue(vNaN, 0);
+                        driveM.Invoke(null, new object[] { arr, new Action(() => { }), null });
+
+                        int afterDrive = ((System.Collections.ICollection)driversF.GetValue(null)).Count;
+
+                        // 手动喂一帧：_lastTicks 为 0 时第一次只记时间，所以喂两次
+                        renderingM.Invoke(null, new object[] { null, EventArgs.Empty });
+                        System.Threading.Thread.Sleep(20);
+                        renderingM.Invoke(null, new object[] { null, EventArgs.Empty });
+
+                        int afterRender = ((System.Collections.ICollection)driversF.GetValue(null)).Count;
+
+                        R("GUARD-4 NaN 驱动器会被立刻回收（不发散下去）",
+                            afterDrive > before && afterRender < afterDrive,
+                            "驱动器数 before=" + before + " 加了之后=" + afterDrive +
+                            " 渲染一帧后=" + afterRender +
+                            (afterRender < afterDrive ? "（已回收）" : " !! 还挂着，NaN 会一直传播"));
+                    }
+                    else
+                    {
+                        R("GUARD-3 Value / OnRendering / Drivers 可访问", false,
+                            "valueType=" + (valueType == null ? "null" : "ok") +
+                            " rendering=" + (renderingM == null ? "null" : "ok") +
+                            " drivers=" + (driversF == null ? "null" : "ok"));
+                    }
+                }
+            }
+            catch (Exception ex) { R("GUARD", false, Trim(ex.Message)); }
+
             Log("=== 冒烟自测结束: PASS=" + pass + " FAIL=" + fail + " ===");
         }
         /// <summary>
