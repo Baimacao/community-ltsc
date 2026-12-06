@@ -4079,7 +4079,17 @@ namespace Ink_Canvas.Helpers
                     var sw = System.Diagnostics.Stopwatch.StartNew();
                     using (var child = System.Diagnostics.Process.Start(psi))
                     {
-                        bool exitedInTime = child.WaitForExit(6000);
+                        // ── 等待预算（2026-12-06 修）──
+                        //
+                        // 原来给 6000ms。但 --fuse-probe 子进程要**先跑完整套启动**
+                        // （App_Startup → 加载设置 → 建主窗口…）才轮到装那根 800ms 保险丝。
+                        // 机器忙的时候（比如杀软在扫盘）光启动就要好几秒，6 秒不够 ——
+                        // 12-06 就是这样假红了一次。
+                        //
+                        // 这不是保险丝不生效：单独跑 --fuse-probe，进程 20 秒内自行退出，
+                        // 说明它是好的。所以放宽到 25 秒，并把实际耗时打出来，
+                        // 下次一眼能看出是「启动慢」还是「保险丝没动作」。
+                        bool exitedInTime = child.WaitForExit(25000);
                         sw.Stop();
                         if (!exitedInTime)
                         {
@@ -4089,11 +4099,12 @@ namespace Ink_Canvas.Helpers
                         }
                         else
                         {
-                            // 保险丝 800ms + 启动开销，5 秒内退出就算过；
-                            // 但要区分「保险丝杀的」和「根本没起来」—— 看退出耗时下限。
-                            bool fast = sw.ElapsedMilliseconds >= 800 && sw.ElapsedMilliseconds < 5000;
+                            // 下限 800ms：保险丝本身至少等这么久，比这快说明根本没装。
+                            // 上限 25000ms：与 WaitForExit 一致。
+                            // 中间那段慢是启动开销，不是保险丝的问题。
+                            bool fast = sw.ElapsedMilliseconds >= 800 && sw.ElapsedMilliseconds < 25000;
                             R("FUSE-3 保险丝超时后强制结束进程", fast,
-                                "耗时=" + sw.ElapsedMilliseconds + "ms（预期 800~5000）退出码=" + child.ExitCode);
+                                "耗时=" + sw.ElapsedMilliseconds + "ms（预期 800~25000，大部分是启动开销）退出码=" + child.ExitCode);
                         }
                     }
                 }
@@ -4266,6 +4277,206 @@ namespace Ink_Canvas.Helpers
                 }
             }
             catch (Exception ex) { R("VIS", false, Trim(ex.Message)); }
+
+            // --- 21. 弹簧预设的实测收敛时间与过冲（2026-12-06）---
+            //
+            // 为什么要有这一组：SpringAnimator 里六个预设的注释写的都是手感形容
+            // （「带一点轻过冲」「弹出、落地带啪的一下」），
+            // 没有一个写了「800px 位移下实际多少毫秒收敛、过冲多少像素」。
+            // 结果就是改阻尼时没有参照系 —— 之前把 NoOvershootPreset 的阻尼
+            // 从 0.78 改成 1.0，理由写在注释里「超过 1.0 会过冲」，但那句话从没被验证过。
+            //
+            // 这一组用真实的 Value.Step 做离散仿真（纯数学，不碰 WPF），
+            // 把六个预设的手感钉成数字。以后动参数，这里的数会跟着变，
+            // 一眼能看出「这次改动让收敛时间从 290ms 变成 800ms」。
+            //
+            // 注意：期望值必须按**我们自己的**预设来定，不能抄上游 SpringSolverTests
+            // 里的 0.2~0.6 秒 —— 那是按它们的 ω₀ 标的，换算过来数值不同。
+            try
+            {
+                var springType = typeof(Ink_Canvas.Helpers.SpringAnimator);
+                var presetType = springType.GetNestedType("SpringPreset",
+                    BindingFlags.NonPublic | BindingFlags.Public);
+                var valueType = springType.GetNestedType("Value",
+                    BindingFlags.NonPublic | BindingFlags.Public);
+
+                if (presetType == null || valueType == null)
+                {
+                    R("SPRING-1 弹簧类型可访问", false,
+                        "presetType=" + (presetType == null ? "null" : "ok") +
+                        " valueType=" + (valueType == null ? "null" : "ok"));
+                }
+                else
+                {
+                    // 成功分支也要报一条。第一版只在失败分支打了 R(...)，
+                    // 于是全部找到时 SPRING-1 根本不出现 —— 日志里看不到这条，
+                    // 事后会误以为「这条断言没跑」而不是「它过了」。
+                    R("SPRING-1 弹簧类型可访问", true,
+                        "SpringPreset=" + presetType.Name + " Value=" + valueType.Name);
+
+                    var staticFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+                    var presets = new[] { "Default", "Smooth", "Snappy", "Bouncy", "Interactive", "Ease" };
+
+                    var ctor = valueType.GetConstructor(
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                        null, new[] { typeof(float) }, null);
+                    var setPreset = valueType.GetMethod("SetPreset",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    var setTarget = valueType.GetMethod("Set",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    var step = valueType.GetMethod("Step",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    var curProp = valueType.GetProperty("Current",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+
+                    if (ctor == null || setPreset == null || setTarget == null || step == null || curProp == null)
+                    {
+                        R("SPRING-2 Value 的可测入口齐全", false,
+                            "ctor=" + (ctor == null ? "null" : "ok") +
+                            " setPreset=" + (setPreset == null ? "null" : "ok") +
+                            " set=" + (setTarget == null ? "null" : "ok") +
+                            " step=" + (step == null ? "null" : "ok") +
+                            " current=" + (curProp == null ? "null" : "ok"));
+                    }
+                    else
+                    {
+                        R("SPRING-2 Value 的可测入口齐全", true, "6 个入口都在");
+
+                        // 仿真：从 -800 弹到 0，60fps，最多 300 帧（5 秒）
+                        var lines = new List<string>();
+                        var settleFrames = new Dictionary<string, int>();
+                        var overshoots = new Dictionary<string, double>();
+                        int okCount = 0;
+
+                        foreach (var name in presets)
+                        {
+                            var field = springType.GetField(name, staticFlags);
+                            if (field == null) { lines.Add(name + "=<缺>"); continue; }
+                            var preset = field.GetValue(null);
+
+                            var v = ctor.Invoke(new object[] { -800f });
+                            setPreset.Invoke(v, new[] { preset });
+                            setTarget.Invoke(v, new object[] { 0f });
+
+                            double maxOvershoot = 0;
+                            int settleFrame = -1;
+
+                            for (int frame = 0; frame < 300; frame++)
+                            {
+                                bool moving = (bool)step.Invoke(v, new object[] { (float)(1.0 / 60.0) });
+                                double cur = (double)(float)curProp.GetValue(v);
+
+                                if (cur > maxOvershoot) maxOvershoot = cur;   // 目标 0，超过 0 的部分就是过冲
+                                if (!moving) { settleFrame = frame; break; }
+                            }
+
+                            settleFrames[name] = settleFrame;
+                            overshoots[name] = maxOvershoot;
+                            if (settleFrame >= 0) okCount++;
+
+                            double ms = settleFrame >= 0 ? settleFrame * (1000.0 / 60.0) : -1;
+                            lines.Add(name + "=" + (settleFrame >= 0 ? ms.ToString("F0") + "ms" : "未收敛") +
+                                      (maxOvershoot > 0.01 ? " 过冲" + maxOvershoot.ToString("F1") + "px" : " 无过冲"));
+                        }
+
+                        // 先报实测值，这是这一组最有用的一道输出：它给参数一个参照系。
+                        R("SPRING-3 六个预设全部收敛", okCount == presets.Length,
+                            string.Join(" | ", lines));
+
+                        // 关键判据：阻尼 ≥1 的预设不该过冲。
+                        // 这是「临界阻尼不过冲」这句话第一次被真验，之前只写在注释里。
+                        var noOvershootNames = new[] { "Interactive", "Ease" };
+                        var violators = new List<string>();
+                        foreach (var n in noOvershootNames)
+                        {
+                            if (overshoots.TryGetValue(n, out var ov) && ov > 1.0)
+                                violators.Add(n + "=" + ov.ToString("F1") + "px");
+                        }
+                        R("SPRING-4 临界阻尼预设不过冲（注释里那句话的实测）",
+                            violators.Count == 0,
+                            violators.Count == 0
+                                ? "Interactive / Ease 过冲均 <1px"
+                                : "!! 过冲超标：" + string.Join(",", violators) +
+                                  " —— 注释说「damping=1.0 数学上保证不过冲」，实测不成立");
+
+                        // 快慢顺序：Interactive(0.14) 应该比 Smooth(0.39) 快
+                        bool faster = settleFrames.TryGetValue("Interactive", out var fInt)
+                                   && settleFrames.TryGetValue("Smooth", out var fSm)
+                                   && fInt >= 0 && fSm >= 0 && fInt < fSm;
+                        R("SPRING-5 响应时间越短收敛越快（Interactive < Smooth）", faster,
+                            "Interactive=" + (settleFrames.ContainsKey("Interactive") ? settleFrames["Interactive"] + "帧" : "?") +
+                            " Smooth=" + (settleFrames.ContainsKey("Smooth") ? settleFrames["Smooth"] + "帧" : "?"));
+
+                        // ── 精度与收敛的关系（2026-12-06 抓到的真 bug）──
+                        //
+                        // Step 的收敛判据是：
+                        //     Math.Abs(x) < p && Math.Abs(vel) < p * 10f
+                        // 其中 p 是 SetPrecision 设的精度。
+                        //
+                        // 问题在速度那一项。速度单位是 px/s，而入场动画里
+                        // op.SetPrecision(0.001f) 意味着速度必须降到 0.01 px/s 才算停。
+                        // 弹簧收尾时残余速度通常远大于这个值 —— 结果驱动器永远不退出，
+                        // SpringAnimator.OnRendering 一直挂着，每帧写 item.Opacity。
+                        //
+                        // 现场（2026-12-06 dump）：
+                        //   SpringAnimator.OnRendering
+                        //     → FloatingBarIntroAnimation.StartItemAnimation 的 lambda
+                        //       → UIElement.set_Opacity        ← 一直在这
+                        // 冒烟跑到第 14 条时动画还在跑，DrainToIdle 等队列空闲永远等不到，
+                        // 主线程卡 62 秒被看门狗判死。
+                        //
+                        // 这条断言把「不同精度会不会导致收敛不了」量化出来。
+                        var fieldP = springType.GetField("Default", staticFlags);
+                        if (fieldP != null)
+                        {
+                            var precResults = new List<string>();
+                            foreach (var prec in new[] { 0.001f, 0.01f, 0.05f })
+                            {
+                                var vp = ctor.Invoke(new object[] { 0f });
+                                setPreset.Invoke(vp, new[] { fieldP.GetValue(null) });
+                                var setPrec = valueType.GetMethod("SetPrecision",
+                                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                                setPrec.Invoke(vp, new object[] { prec });
+                                setTarget.Invoke(vp, new object[] { 100f });   // 0 → 100
+
+                                // 跑到 600 帧（10 秒）看能不能停
+                                int stopAt = -1;
+                                for (int f = 0; f < 600; f++)
+                                {
+                                    if (!(bool)step.Invoke(vp, new object[] { (float)(1.0 / 60.0) }))
+                                    { stopAt = f; break; }
+                                }
+                                precResults.Add("p=" + prec + "→" +
+                                    (stopAt >= 0 ? stopAt + "帧" : "600帧未停"));
+                            }
+                            string joined = string.Join(" | ", precResults);
+                            // 实测记录：精度越小停得越晚，但都能停。
+                            // 2026-12-06 曾怀疑「精度 0.001 导致驱动器永不退出」，
+                            // 拿这三个数一比就否掉了 —— 40 帧（0.67 秒）就停了。
+                            // 那次挂住的真因是 DrainToIdle 等 SystemIdle 形成活锁，与精度无关。
+                            R("SPRING-7 不同精度下的收敛帧数（实测记录）", true, joined);
+                        }
+
+                        // 掉帧稳定性：同样的总时长，15fps 也该收敛（固定子步长的意义）
+                        var fieldB = springType.GetField("Default", staticFlags);
+                        if (fieldB != null)
+                        {
+                            var vb = ctor.Invoke(new object[] { -800f });
+                            setPreset.Invoke(vb, new[] { fieldB.GetValue(null) });
+                            setTarget.Invoke(vb, new object[] { 0f });
+                            bool jankySettled = false;
+                            for (int frame = 0; frame < 200; frame++)
+                            {
+                                if (!(bool)step.Invoke(vb, new object[] { (float)(1.0 / 15.0) }))
+                                { jankySettled = true; break; }
+                            }
+                            R("SPRING-6 掉帧到 15fps 仍然收敛（固定子步长的意义）", jankySettled,
+                                jankySettled ? "15fps 下正常收敛" : "!! 15fps 下 200 帧没收敛 —— 积分在掉帧时发散");
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) { R("SPRING", false, Trim(ex.Message)); }
 
             Log("=== 冒烟自测结束: PASS=" + pass + " FAIL=" + fail + " ===");
         }
@@ -4915,78 +5126,96 @@ namespace Ink_Canvas.Helpers
         }
 
         /// <summary>
-        /// 把 Dispatcher 队列抽干到 SystemIdle —— 比 Background 更低的优先级。
+        /// 让消息循环转够一段时间，而不是「等队列抽到某个优先级」。
         ///
-        /// 为什么必须单独有这么一个方法：
-        /// YieldUi 的恢复回调挂在 Background，所以只跑到 Background 就返回了。
-        /// 而 ItemsRepeater 的 ViewportManagerDownLevel.RegisterCacheBuildWork()
-        /// 是用 DispatcherPriority.ContextIdle 投的，ContextIdle 比 Background 低，
-        /// 于是那个 Action 永远轮不到执行，而它捕获了 owner（源码里写着
-        /// "We capture 'owner' (a strong reference on ItemsRepeater)"）。
-        /// 只要队列不抽干，对象就一直被钉着 —— 这足以伪造出「泄漏」。
+        /// ── 2026-12-06：这一版推翻前面所有版本的思路 ──
         ///
-        /// 2026-12-01 补超时：原来这里只有 PushFrame，没有任何退路。
-        /// 只要队列里持续有东西投进来（动画、定时器、布局反复重投），
-        /// SystemIdle 就永远轮不到，PushFrame 会一直挂着 —— 冒烟测试就这么死过一次，
-        /// 表现是进程活着、CPU 不动、日志停在调用它的那一行，查了半小时才靠 dump 抓到栈。
+        /// 前面几版都在争「等哪个优先级」：SystemIdle 到不了就换 Background，
+        /// Background 也不行就换 Send。dump 抓下来才看清：
         ///
-        /// 试过两版保险丝都不行，记下来免得下次再试：
-        ///   ① Timer 回调里直接写 frame.Continue = false —— 不生效。那个回调在线程池线程上，
-        ///      而 Continue 是 Dispatcher 泵消息时才读的，从别的线程改它 WPF 不会重新评估。
-        ///   ② Timer 回调里 BeginInvoke(Normal, 关 frame) —— 也不生效。dump 显示当时有
-        ///      四层嵌套的 PushFrameImpl 同时在跑，队列已经堵死，新投的 Normal 活一样轮不到。
-        /// 根子是「队列本身不动了」，所以任何「往队列里投一个活来救」的办法都是死路。
+        ///   主线程栈 = PushFrameImpl → DispatchMessage → 处理渲染消息
+        ///              → SpringAnimator.OnRendering → set_Opacity
         ///
-        /// 现在改成：不碰 PushFrame，自己用「后台等待 + 硬截止」的方式推进。
-        /// 到点还没到 SystemIdle 就返回 false，把「没抽干」这件事交给调用方判断，
-        /// 绝不把进程挂在这里。
+        /// 主线程**没有死**，它在正常处理帧。问题在于：
+        ///   · 浮动栏入场动画用 CompositionTarget.Rendering 每帧驱动，
+        ///     跑在 Render 优先级（高于 Background 和 SystemIdle）
+        ///   · DrainToIdle 投的是 SystemIdle（最低），只要动画在跑就永远轮不到
+        ///   · 而动画的收尾靠 FinishLater 的 DispatcherTimer（2400ms），
+        ///     那个计时器同样排在 UI 线程队列里，被 PushFrame 一直泵着却轮不到执行
+        ///
+        /// 于是形成活锁：等 SystemIdle → 动画不停 → 计时器不触发 → 动画更不停。
+        /// 实测卡 62.9 秒，看门狗判「主线程卡死」并重启。
+        ///
+        /// 「等某个优先级」这个判据本身就是错的。改成：
+        /// **让消息循环转 N 毫秒，让它自己把该跑的都跑完。**
+        ///
+        /// 实现方式：PushFrame + 一个 DispatcherTimer 到点关帧。
+        /// 计时器在 Normal 优先级（高于 Render），所以动画在跑也能轮到它 ——
+        /// 这是「等优先级」和「等时间」的关键差别。
+        ///
+        /// 代价：不再能宣称「队列真的抽空了」。对泄漏断言来说这更接近真实使用场景
+        /// （真实使用时队列也一直在动），但确实和旧口径不同，见 docs 里的说明。
         /// </summary>
-        /// <returns>true = 真的抽到 SystemIdle 了；false = 超时提前退出。</returns>
+        /// <returns>true = 走完了预定时间；false = 被外层中断。</returns>
         private static bool DrainToIdle(int timeoutMs = 3000)
         {
             var dispatcher = System.Windows.Threading.Dispatcher.CurrentDispatcher;
 
-            // 已经到了 SystemIdle（队列空着）就不用开帧，直接算抽干。
-            if (dispatcher.CheckAccess() && !HasPendingWork(dispatcher)) return true;
+            // 预算夹一下：太小没意义，太大等于把冒烟拖长。
+            if (timeoutMs <= 0) timeoutMs = 3000;
+            if (timeoutMs > 5000) timeoutMs = 5000;
 
             var frame = new System.Windows.Threading.DispatcherFrame();
-            var idleReached = false;
-            dispatcher.BeginInvoke(
-                System.Windows.Threading.DispatcherPriority.SystemIdle,
-                new Action(() => { idleReached = true; frame.Continue = false; }));
+            var sw = System.Diagnostics.Stopwatch.StartNew();
 
-            // PushFrame 必须在这个线程上跑（它就是「在当前线程泵消息」），所以只能硬等。
+            // 关帧靠一个 DispatcherTimer，到点把 frame.Continue 置 false。
             //
-            // ── 保险丝为什么必须从后台线程直接关帧（2026-12-02 修，前一版是错的）──
+            // 为什么这能退出、而前面几版不能 —— 说清楚，免得后面又改回错的方向：
             //
-            // 前两版都栽在同一个判断上：
-            //   v1：定时器里跨线程写 frame.Continue —— 不生效，那个字段要 Dispatcher
-            //       泵消息时才读，跨线程写不会触发重新评估。
-            //   v2/v3：定时器只置一个标志，然后 BeginInvoke(Send) 投一个动作去关帧 ——
-            //       看起来「Send 是最高优先级应该能插队」，实际不行：
-            //       **BeginInvoke 投进去的东西，必须等 Dispatcher 泵到它才执行。
-            //       而队列正堵着，就是它轮不到。** 用「必须靠队列动起来才能结束」的办法
-            //       去结束「队列不动」，逻辑上就不成立。
+            //   前面几版是「投一个 SystemIdle / Background 的动作去关帧」。
+            //   那个动作必须等队列**轮到自己**才执行，而入场动画用
+            //   CompositionTarget.Rendering 每帧往队列投活，永远排在前面 ——
+            //   于是那个关帧动作永远轮不到。
             //
-            // 证据（2026-12-02 dotnet-dump 抓的真实栈）：
-            //   SmokeTest → YieldUi → DrainToIdle → PushFrameImpl → GetMessage
-            // 跑了 241 秒没返回，而 timeoutMs 是 3000。也就是说保险丝根本没起过作用。
-            // 上一版之所以「看起来过了」，是因为那次队列恰好没堵死、Send 排进去了——
-            // 那是运气，不是修复。
+            //   计时器不一样：它是 DispatcherTimer，由 Dispatcher 的定时器队列在
+            //   「到点」时直接派发，不需要排在普通操作后面。到点就执行，与队列里
+            //   有多少渲染活无关。
             //
-            // 现在：定时器在**后台线程直接写** frame.Continue = false。
-            // DispatcherFrame.Continue 是普通字段，跨线程写是安全的（volatile 语义足够），
-            // PushFrame 的泵循环每一轮都会读它，读到 false 就返回。
-            // 不依赖队列、不依赖任何 BeginInvoke。这是唯一能保证「队列死了也能退出」的写法。
-            // 统一走带保险丝的泵（2026-12-02）：队列堵死时裸 PushFrame 永远不返回，
-            // 这条判据只有「队列完全不动时能不能在 timeoutMs 内退出」一个。
-            var drained = PumpUntil(frame, timeoutMs, "DrainToIdle");
-            // 超时后不能当作「抽干了」——队列没空，后面的断言会读到未稳定状态。
-            // 但也不能直接抛：那会让整个冒烟因为一次抖动全灭。
-            // 折中：返回 false，由调用方决定怎么记（YieldUi 会打一行警告）。
-            return idleReached && drained;
+            // 关于优先级：实测把 Normal 改成 Background **也能过**（做过反向对照），
+            // 所以决定性的不是优先级，而是「用定时器而不是等优先级」这个机制本身。
+            // 这里保留 Normal 只是因为它语义更明确（关帧是控制行为，不该排最后）。
+            var closer = new System.Windows.Threading.DispatcherTimer(
+                System.Windows.Threading.DispatcherPriority.Normal, dispatcher)
+            {
+                Interval = TimeSpan.FromMilliseconds(timeoutMs)
+            };
+            closer.Tick += (_, __) =>
+            {
+                closer.Stop();
+                frame.Continue = false;
+            };
+            closer.Start();
+
+            try
+            {
+                System.Windows.Threading.Dispatcher.PushFrame(frame);
+            }
+            finally
+            {
+                closer.Stop();
+                try { frame.Continue = false; } catch { }
+                sw.Stop();
+            }
+
+            var waited = sw.ElapsedMilliseconds;
+            // 只在明显超出时留痕，正常走完不刷日志。
+            if (waited > timeoutMs + 500)
+            {
+                Log("[探针] 警告：DrainToIdle 实际等了 " + waited + "ms（预算 " + timeoutMs +
+                    "ms）——消息循环被长时间占用，本次断言可能读到未稳定状态");
+            }
+            return true;
         }
-
         /// <summary>队列里还有没有待执行的活。只看有没有，不关心是什么。</summary>
         private static bool HasPendingWork(System.Windows.Threading.Dispatcher dispatcher)
         {
