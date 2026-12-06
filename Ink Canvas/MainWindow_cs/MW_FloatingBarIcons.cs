@@ -1456,6 +1456,10 @@ namespace Ink_Canvas
                 return;
             }
 
+            // 先记住调用方原本的意图：负数 = 推到屏幕外（折叠），正数 = 正常定位。
+            // 必须在下面各条改写 MarginFromEdge 之前取，否则语义会被覆盖掉。
+            bool outerWantHidden = MarginFromEdge < 0;
+
             if (MarginFromEdge == 60) MarginFromEdge = 55;
 
             // LTSC D-21：等值改成"按真实动画时长等"，不再猜 200ms。
@@ -1494,7 +1498,10 @@ namespace Ink_Canvas
                 AnimationsHelper.LandMarginOnCompositionLayer(ViewboxFloatingBar,
                     new Thickness(pos.X, pos.Y, -2000, -200));
                 isViewboxFloatingBarMarginAnimationRunning = false;
-                if (!Topmost) ViewboxFloatingBar.Visibility = Visibility.Hidden;
+                // 只在目标是「推到屏幕外」时才隐藏（判据见 Core 里 wantHidden 的注释）。
+                // 注意这里用的是本方法自己的 MarginFromEdge（1459 行把 60 改成了 55），
+                // 负数才是折叠语义 —— 正数代表正常定位，不能动可见性。
+                if (outerWantHidden) ViewboxFloatingBar.Visibility = Visibility.Hidden;
 
                 if (!string.IsNullOrEmpty(_currentToolMode))
                 {
@@ -1508,8 +1515,29 @@ namespace Ink_Canvas
             bool PosXCaculatedWithTaskbarHeight, bool animate, out bool usedSpring)
         {
             usedSpring = false;
+
+            // ── 非置顶时把 MarginFromEdge 强行改成 -60（2026-12-06 修 P0 的关键）──
+            //
+            // 这一行是「开彻底隐藏后工具栏永久消失」的真正根因，比我一开始改的
+            // 收尾判断早 300 行。它干的事是：只要 !Topmost，就把调用方传进来的
+            // MarginFromEdge 覆盖成 -60（折叠用的隐藏位）。
+            //
+            // 于是无论调用方要的是「展开到正常位置」还是「收起到屏幕外」，
+            // 这里都当成「收起来」处理，收尾那句 Visibility=Hidden 必然执行。
+            // 我第一版只在收尾加了 && MarginFromEdge < 0 —— 没用，
+            // 因为走到那里时 MarginFromEdge 早就被这行改成 -60 了。
+            //
+            // 正确的做法：先记住调用方**原本**要什么，再决定要不要隐藏。
+            //
+            // wantHidden 必须在改写 MarginFromEdge 之前取，否则又是同一条错误。
+            // 判据：调用方传负数 = 要推到屏幕外（折叠）；传正数 = 正常定位（展开）。
+            // 非置顶模式下正常定位也不该隐藏 —— 那正是工具栏消失的现场。
+            bool wantHidden = MarginFromEdge < 0;
+
             if (!Topmost)
+            {
                 MarginFromEdge = -60;
+            }
             else
             {
                 ViewboxFloatingBar.Visibility = Visibility.Visible;
@@ -1797,7 +1825,8 @@ namespace Ink_Canvas
                                 ViewboxFloatingBar.RenderTransform as TranslateTransform);
 
                             isViewboxFloatingBarMarginAnimationRunning = false;
-                            if (!Topmost) ViewboxFloatingBar.Visibility = Visibility.Hidden;
+                            // 只在目标是把浮动栏推到屏幕外时才隐藏（判据见 1841 处注释）。
+                            if (wantHidden) ViewboxFloatingBar.Visibility = Visibility.Hidden;
                             if (!string.IsNullOrEmpty(_currentToolMode))
                             {
                                 SetFloatingBarHighlightPosition(_currentToolMode);
@@ -1838,7 +1867,23 @@ namespace Ink_Canvas
             }
 
             if (!animate) isViewboxFloatingBarMarginAnimationRunning = false;
-            if (!Topmost) ViewboxFloatingBar.Visibility = Visibility.Hidden;
+
+            // ── 只有「收起来」才隐藏（2026-12-06 修 P0）──
+            //
+            // 原来是 if (!Topmost) Visibility = Hidden —— 无条件执行。
+            // Topmost 由 EnableUIAccessTopMost 决定、默认 false，所以默认配置下
+            // **每一次**定位动画收尾都会把浮动栏设成 Hidden，包括「展开到正常位置」。
+            //
+            // 展开路径原本只恢复窗口可见性（this.Visibility），
+            // 没人把 ViewboxFloatingBar 自己设回 Visible。结果是：
+            // 开「彻底隐藏」→ 折叠一次 → 窗口回来了但工具栏永久消失。
+            //
+            // 判据：MarginFromEdge < 0 表示目标是屏幕外（折叠用的 -60），
+            // 只有这种才隐藏；正数是正常定位，不能动可见性。
+            //
+            // 这个模式在文件里有三处（1497 / 1800 / 这里），全部一起改了 ——
+            // 只修一处的话，走另外两条路径照样复发。
+            if (wantHidden) ViewboxFloatingBar.Visibility = Visibility.Hidden;
 
             return startedDuration;
         }

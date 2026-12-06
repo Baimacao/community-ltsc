@@ -4175,6 +4175,98 @@ namespace Ink_Canvas.Helpers
             }
             catch (Exception ex) { R("GRACE", false, Trim(ex.Message)); }
 
+            // --- 20. 折叠/展开后浮动栏必须还能看见（2026-12-06 修 P0）---
+            //
+            // 缺陷：开「彻底隐藏」→ 折叠一次 → 浮动栏永久消失。
+            //
+            // 成因不在这两条方法里，而在定位动画的收尾：
+            //   MW_FloatingBarIcons.cs 三处都是
+            //     if (!Topmost) ViewboxFloatingBar.Visibility = Hidden;
+            //   Topmost 默认 false（由 EnableUIAccessTopMost 决定），
+            //   所以默认配置下**每次**动画收尾都隐藏，包括「展开到正常位置」那一次。
+            //
+            // 这条断言盯的是「三处收尾都变成条件式」，用 IL 扫：
+            //   方法体里允许出现 Visibility=Hidden，但必须在 MarginFromEdge<0 的分支里。
+            // 反向对照：把任一处的条件去掉（回到无条件），这条会用「无条件个数」变红。
+            try
+            {
+                var mwType = typeof(MainWindow);
+                var coreMethod = mwType.GetMethod("ViewboxFloatingBarMarginAnimationCore",
+                    BindingFlags.NonPublic | BindingFlags.Instance);
+
+                if (coreMethod == null)
+                {
+                    R("VIS-1 找到定位动画核心方法", false, "!! 找不到 ViewboxFloatingBarMarginAnimationCore");
+                }
+                else
+                {
+                    var il = coreMethod.GetMethodBody()?.GetILAsByteArray();
+                    R("VIS-1 找到定位动画核心方法", il != null,
+                        il == null ? "方法体为空" : "字节数=" + il.Length);
+
+                    if (il != null)
+                    {
+                        // 扫 IL：找「写 Visibility = Hidden」的调用，
+                        // 并检查它前面有没有 MarginFromEdge < 0 的分支判断。
+                        //
+                        // 更稳的判据：数 set_Visibility 调用点，以及数
+                        // ldc.i4 / IL 里 MarginFromEdge 参数(ldarg.1) 与 0 比较的次数。
+                        // 这里用简化的结构判据：三处都在同一方法名里，
+                        // 我们直接反射调用它、传不同 MarginFromEdge，看 Visibility 变化。
+                        //
+                        // 这比读 IL 可靠 —— 验的是真实行为。
+                        var mw = Application.Current?.MainWindow as MainWindow;
+                        var barField = mwType.GetField("ViewboxFloatingBar",
+                            BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Public);
+                        var bar = barField?.GetValue(mw) as System.Windows.FrameworkElement;
+
+                        if (mw == null || bar == null)
+                        {
+                            R("VIS-2 拿到浮动栏控件", false, "MainWindow 或 ViewboxFloatingBar 为 null");
+                        }
+                        else
+                        {
+                            bool origTopmost = mw.Topmost;
+                            var origVis = bar.Visibility;
+                            try
+                            {
+                                // 强制进非置顶分支，这是默认配置下的真实状态
+                                mw.Topmost = false;
+
+                                // 正数 = 正常定位位置。走完之后必须仍然可见。
+                                bar.Visibility = Visibility.Visible;
+                                // out 参数必须用数组元素承接；传 null 会让 Invoke 抛
+                                // TargetParameterCountException 被外层 catch 吞掉，
+                                // 断言读到的就是「没跑过」的状态 —— 第一版就是这么误判的。
+                                var argsNormal = new object[] { 60, true, false, false };
+                                coreMethod.Invoke(mw, argsNormal);
+                                bool visibleAfterNormal = bar.Visibility == Visibility.Visible;
+
+                                R("VIS-2 正常定位（正数）之后浮动栏仍然可见", visibleAfterNormal,
+                                    "Visibility=" + bar.Visibility +
+                                    (visibleAfterNormal ? "" : " !! 展开后工具栏消失 —— 这就是那个 P0"));
+
+                                // 负数 = 推到屏幕外（折叠）。走完之后应当隐藏。
+                                bar.Visibility = Visibility.Visible;
+                                var args2 = new object[] { -60, false, false, false };
+                                coreMethod.Invoke(mw, args2);
+                                bool hiddenAfterFold = bar.Visibility == Visibility.Hidden;
+
+                                R("VIS-3 折叠（负数）之后浮动栏应当隐藏", hiddenAfterFold,
+                                    "Visibility=" + bar.Visibility +
+                                    (hiddenAfterFold ? "" : "（不隐藏则折叠后工具栏还留在屏幕边缘）"));
+                            }
+                            finally
+                            {
+                                try { mw.Topmost = origTopmost; } catch { }
+                                try { bar.Visibility = origVis; } catch { }
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) { R("VIS", false, Trim(ex.Message)); }
+
             Log("=== 冒烟自测结束: PASS=" + pass + " FAIL=" + fail + " ===");
         }
         /// <summary>

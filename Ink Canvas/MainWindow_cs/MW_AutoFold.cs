@@ -25,6 +25,12 @@ namespace Ink_Canvas
         private int _sidePanelAnimVersion = 0;
 
         /// <summary>
+        /// 上一次侧边栏动画的时长（秒）。用于「按真实时长等」，而不是写死一个数。
+        /// 由 SidePannelMarginAnimation 在启动动画时写入，等的时候读。
+        /// </summary>
+        private double _lastSidePanelAnimSeconds;
+
+        /// <summary>
         /// 侧边栏展开时距屏幕边缘的边距。
         ///
         /// 这个值必须按**外观类型**区分，因为两种外观的内部结构完全不同：
@@ -563,6 +569,27 @@ namespace Ink_Canvas
                 // 新只在屏幕模式下显示浮动栏
                 if (currentMode == 0)
                 {
+                    // ── 必须先把浮动栏的可见性恢复回来（2026-12-06 修 P0）──
+                    //
+                    // 缺陷：开启「彻底隐藏」后折叠一次，浮动栏再也回不来。
+                    //
+                    // 成因不在折叠逻辑，而在**动画收尾时的一句无条件隐藏**：
+                    //   MW_FloatingBarIcons.cs:1841
+                    //     if (!Topmost) ViewboxFloatingBar.Visibility = Visibility.Hidden;
+                    //
+                    // Topmost 由 EnableUIAccessTopMost 决定，默认 false —— 也就是说
+                    // 默认配置下**每次定位动画结束都会把浮动栏设成 Hidden**。
+                    // 展开路径原本只恢复了窗口可见性（this.Visibility），
+                    // 从来没有把 ViewboxFloatingBar 自己恢复成 Visible。
+                    // 于是用户看到「窗口回来了、桌面正常，但工具栏没了」。
+                    //
+                    // 为什么必须放在定位动画**之前**：动画作用在一个 Hidden 的元素上
+                    // 不会出帧，等于白跑一遍；先恢复可见性，动画才有意义。
+                    if (ViewboxFloatingBar.Visibility != Visibility.Visible)
+                    {
+                        ViewboxFloatingBar.Visibility = Visibility.Visible;
+                    }
+
                     // 强制更新布局以确保ActualWidth正确
                     ViewboxFloatingBar.UpdateLayout();
 
@@ -669,7 +696,12 @@ namespace Ink_Canvas
                 //
                 // 改成和浮动栏同量级。不用完全相等：侧边栏是简单的平移，
                 // 比弹簧收尾快一点更自然；但差一倍太多。
+                // 动画被全局禁用时，EffectiveDuration 会把时长归零 ——
+                // 等待那边必须知道这件事，否则会为一个没跑的动画白等 350ms。
                 double sidePanelSeconds = isNoAnimation ? 0 : 0.30;
+                _lastSidePanelAnimSeconds = AnimationsHelper.AnimationsDisabled
+                    ? 0
+                    : sidePanelSeconds;
 
                 if (!AnimationsHelper.TryAnimateMarginOnCompositionLayer(
                         LeftSidePanel, leftTarget, sidePanelSeconds, new CubicEase()))
@@ -698,7 +730,20 @@ namespace Ink_Canvas
                 }
             });
 
-            await Task.Delay(600);
+            // ── 等多久（2026-12-06 修）──
+            //
+            // 原来是写死 Task.Delay(600)，而上面两段动画的时长是 sidePanelSeconds
+            // （默认 0.30 秒 = 300ms）。也就是每次都白等 300 毫秒。
+            //
+            // 浮动栏那边 0.1j 已经改成「按真实动画时长等」了（见 AnimationsHelper
+            // 的 D-21 注释：原来也写死 200ms，后来发现动画是 350ms，改成回传实际时长）。
+            // 侧边栏这条当时漏了。
+            //
+            // 白等 300ms 的后果不是「慢一点」这么轻：折叠/展开的整套流程被这条拖住，
+            // 连点时的响应会迟滞，而且 isFloatingBarChangingHideMode 被多占 300ms，
+            // 期间所有折叠/展开请求都被挡回（见 UnFoldFloatingBar 开头那道闸）。
+            var waitMs = (int)Math.Ceiling(_lastSidePanelAnimSeconds * 1000) + 50;
+            if (waitMs > 0) await Task.Delay(waitMs);
 
             if (_sidePanelAnimVersion != thisVersion) return;
 
