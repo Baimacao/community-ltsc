@@ -662,6 +662,28 @@ namespace Ink_Canvas
                     $"存在={System.IO.File.Exists(App.RootPath + Ink_Canvas.Windows.SettingsViews.Helpers.SettingsManager.SettingsFileName)}",
                     LogHelper.LogType.Event);
 
+                // ── 冒烟自测不弹 OOBE（2026-12-06 修）──
+                //
+                // 缺陷：在**全新目录**里跑 --smoke-test 会卡死在第一条断言之后。
+                // dump 抓到的栈：
+                //   SmokeTest → … → CheckAndShowOobe 的 DispatcherTimer
+                //     → OobeWindow.ShowDialog() → PushFrameImpl → GetMessage
+                // ShowDialog 开自己的消息循环等用户点，而冒烟环境没人点 —— 永远挂着。
+                //
+                // 为什么以前没撞上：一直在有 Configs/Settings.json 的构建目录里跑，
+                // HasShownOobe 早就是 true。一旦解压到空目录验证，这个洞就露出来了。
+                // 而「解压到空目录跑一遍」恰恰是打包流程要求的 —— 等于必经之路。
+                //
+                // 判据：冒烟是自动化流程，任何需要人点才能继续的东西都不该出现。
+                if (App.StartArgs != null &&
+                    (App.StartArgs.Contains("--smoke-test") || App.StartArgs.Contains("--grace-probe")))
+                {
+                    LogHelper.WriteLogToFile(
+                        "[OOBE] 冒烟自测模式：跳过首次引导（否则 ShowDialog 会等人点击而永久挂住）",
+                        LogHelper.LogType.Event);
+                    return;
+                }
+
                 if (Settings?.Startup?.HasShownOobe == false)
                 {
                     var oobeTimer = new DispatcherTimer(DispatcherPriority.Loaded, Dispatcher)
