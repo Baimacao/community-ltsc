@@ -1125,6 +1125,40 @@ namespace Ink_Canvas
                 return;
             }
 
+            // ── 长阻塞保护的两种自检（只给测试用，正常启动走不到）──
+            //
+            // 正向：窗口内阻塞 3 秒 —— 心跳断 3 秒但在窗口内，不该被判卡死。
+            // 反向：窗口只开 1 秒但阻塞 35 秒 —— 窗口过期后必须按真卡死处置，
+            //       证明「保护窗口不是万能豁免」。
+            if (e.Args.Contains("--grace-probe"))
+            {
+                LogHelper.WriteLogToFile("App | [grace-probe] 开始：5 秒窗口内阻塞 3 秒");
+                ReportHeartbeatFromUiThread();
+                BeginBlockingGrace(5000, "grace-probe 正向");
+                System.Threading.Thread.Sleep(3000);
+                EndBlockingGrace("grace-probe 正向");
+                LogHelper.WriteLogToFile(
+                    "App | [grace-probe] 结束（上面若没有『主线程卡死』说明窗口生效）",
+                    LogHelper.LogType.Event);
+                Environment.Exit(0);
+                return;
+            }
+
+            if (e.Args.Contains("--grace-expire-probe"))
+            {
+                LogHelper.WriteLogToFile("App | [grace-expire-probe] 开始：1 秒窗口内阻塞 35 秒");
+                ReportHeartbeatFromUiThread();
+                BeginBlockingGrace(1000, "grace-expire 反向");
+                System.Threading.Thread.Sleep(35000);
+                // 走到这里说明没被处置。但看门狗在另一个线程上，
+                // 它可能已经判了卡死并重启 —— 那就是预期行为。
+                LogHelper.WriteLogToFile(
+                    "App | [grace-expire-probe] 35 秒后主线程仍活着；若上面出现过『长阻塞保护超时』或『主线程卡死』则是正确处置",
+                    LogHelper.LogType.Warning);
+                Environment.Exit(0);
+                return;
+            }
+
             if (e.Args.Contains("--smoke-test"))
             {
                 try { Ink_Canvas.Helpers.LtscProbe.SmokeTest(); }
@@ -1537,6 +1571,141 @@ namespace Ink_Canvas
         /// - 该方法会产生外部可观察的副作用：可能启动新进程并调用 Environment.Exit 终止当前进程，或显示消息框。
         /// - 重启前会等待1秒以确保旧进程资源已释放，避免多实例竞争条件。
         /// </remarks>
+        /// <summary>
+        /// 从 UI 线程手动报一次心跳。
+        ///
+        /// 用途：某段代码**明知自己会阻塞 UI 线程**（比如 NHotkey 注册时
+        /// CreateWindowEx 可能被杀软/磁盘拖住几十秒），在它前后各报一次，
+        /// 把这段阻塞从心跳账上抹掉，避免看门狗把正常启动误判成「主线程卡死」。
+        ///
+        /// 只在 UI 线程调用（心跳本来就是这个线程的 DispatcherTimer 在更新）。
+        /// 从别的线程调会写一个不属于它的时间戳，反而制造假象。
+        /// </summary>
+        internal static void ReportHeartbeatFromUiThread()
+        {
+            try
+            {
+                var dispatcher = Current?.Dispatcher;
+                if (dispatcher != null && !dispatcher.CheckAccess())
+                {
+                    // 调错线程了。不抛，但也别乱写 —— 记一笔，方便发现自己用错。
+                    LogHelper.WriteLogToFile(
+                        "ReportHeartbeatFromUiThread 从非 UI 线程被调用，已忽略",
+                        LogHelper.LogType.Warning);
+                    return;
+                }
+                lastHeartbeat = DateTime.Now;
+            }
+            catch
+            {
+                // 心跳这种东西绝不能因为写时间戳失败而影响主流程
+            }
+        }
+
+        /// <summary>
+        /// 长阻塞操作的保护窗口（秒）。非 0 期间看门狗不判「主线程卡死」。
+        ///
+        /// 为什么需要它：ReportHeartbeatFromUiThread 只能在阻塞**前后**报心跳，
+        /// 挡不住「阻塞本身有 50 秒」这种情况 —— 那 50 秒里心跳照样断，
+        /// 30 秒一到看门狗还是会把正常启动杀掉。
+        ///
+        /// 用法：已知会阻塞 UI 线程、且阻塞时长不可控的操作，开一个窗口把它包起来。
+        /// **不是**用来掩盖真卡死的：窗口有上限（见 MaxBlockingGraceSeconds），
+        /// 超过上限照样判卡死，避免自己把自己永久豁免。
+        /// </summary>
+        private static long _blockingGraceUntilTicks;
+        /// <summary>保护窗口的 Warn 只记一次，避免看门狗每 3 秒刷一条。</summary>
+        private static volatile bool _graceWarned;   // Environment.TickCount64 毫秒值
+        private const int MaxBlockingGraceSeconds = 120;
+
+        /// <summary>
+        /// 声明「接下来 UI 线程会被阻塞预计 ms 毫秒，期间别判卡死」。
+        /// 返回值交给 <see cref="EndBlockingGrace"/> 用。
+        /// </summary>
+        internal static long BeginBlockingGrace(int ms, string what)
+        {
+            try
+            {
+                if (ms <= 0) return 0;
+                if (ms > MaxBlockingGraceSeconds * 1000) ms = MaxBlockingGraceSeconds * 1000;
+
+                long until = Environment.TickCount64 + ms;
+                System.Threading.Volatile.Write(ref _blockingGraceUntilTicks, until);
+                LogHelper.WriteLogToFile(
+                    $"进入长阻塞保护：{what} 预计最多 {ms}ms，期间不判主线程卡死",
+                    LogHelper.LogType.Trace);
+                return until;
+            }
+            catch { return 0; }
+        }
+
+        /// <summary>
+        /// 结束保护窗口，并把心跳拉到当前时刻（把刚过去的阻塞从心跳账上抹掉）。
+        /// </summary>
+        internal static void EndBlockingGrace(string what)
+        {
+            try
+            {
+                System.Threading.Volatile.Write(ref _blockingGraceUntilTicks, 0);
+                lastHeartbeat = DateTime.Now;
+                LogHelper.WriteLogToFile($"退出长阻塞保护：{what}", LogHelper.LogType.Trace);
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 保护窗口内的处置档位。
+        ///
+        /// 设计要点：保护窗口**不是「完全不看」**，只是「不立刻杀」。
+        /// 一版实现是「窗口内直接 return，什么都不做」——那等于把真死锁
+        /// 也一起豁免了，用户会面对一个卡死 90 秒没人管的软件，
+        /// 比原来 30 秒就处理还糟。所以改成三档：
+        /// </summary>
+        private enum GraceAction
+        {
+            /// <summary>没在保护窗口里，按正常规则判。</summary>
+            None = 0,
+            /// <summary>在窗口内且心跳还在正常跳 —— 什么都不用做。</summary>
+            Ok = 1,
+            /// <summary>在窗口内但心跳已经断了很久 —— 记日志 + 落崩溃记录，先不动手。</summary>
+            Warn = 2,
+            /// <summary>在窗口内但断得太久（超过窗口剩余或硬上限）—— 不再豁免，按卡死处理。</summary>
+            GiveUp = 3
+        }
+
+        /// <summary>窗口内允许心跳断多久还不升级到 GiveUp（秒）。</summary>
+        private const double GraceMaxHeartbeatGapSeconds = 75.0;
+
+        /// <summary>
+        /// 判断当前该按哪一档处理。调用前需已拿到 sinceHeartbeat。
+        /// </summary>
+        private static GraceAction EvaluateGrace(TimeSpan sinceHeartbeat)
+        {
+            try
+            {
+                long until = System.Threading.Volatile.Read(ref _blockingGraceUntilTicks);
+                bool inWindow = until != 0 && Environment.TickCount64 < until;
+
+                if (!inWindow)
+                {
+                    // 不在窗口里。但如果窗口刚过期且心跳仍然断着，
+                    // 说明「说是长阻塞，其实一直没返回」—— 那就是真卡死，按正常规则处理。
+                    return GraceAction.None;
+                }
+
+                if (sinceHeartbeat.TotalSeconds < 10)
+                    return GraceAction.Ok;
+
+                // 断超过 75 秒：即使还在窗口内也不再豁免。
+                // 理由：窗口是给「可预期的慢」用的，不是给「永远不返回」用的。
+                if (sinceHeartbeat.TotalSeconds > GraceMaxHeartbeatGapSeconds)
+                    return GraceAction.GiveUp;
+
+                return GraceAction.Warn;
+            }
+            catch { return GraceAction.None; }
+        }
+
         private void StartHeartbeatMonitor()
         {
             UpdateCpuUsageSnapshot();
@@ -1590,6 +1759,51 @@ namespace Ink_Canvas
                     {
                         return;
                     }
+
+                    // ── 长阻塞保护窗口的分级处置 ──
+                    //
+                    // 保护窗口是给「已知会阻塞、且时长不可控」的操作用的
+                    // （目前只有 NHotkey 注册，杀软扫盘时实测卡过 50 秒）。
+                    //
+                    // 但窗口内**不能一律不管**，否则真死锁也被一起豁免：
+                    // 用户会面对一个卡死 90 秒、看门狗不吭声的软件。
+                    // 所以分三档 —— Ok 放过、Warn 记日志但先不动手、
+                    // GiveUp 不再豁免按真卡死处理。
+                    var grace = EvaluateGrace(sinceHeartbeat);
+                    if (grace == GraceAction.Ok)
+                    {
+                        return;
+                    }
+                    if (grace == GraceAction.Warn)
+                    {
+                        // 记一次就够，别在 3 秒一跳的看门狗里刷屏。
+                        if (!_graceWarned)
+                        {
+                            _graceWarned = true;
+                            string warnMsg = $"长阻塞保护中，但心跳已中断 {sinceHeartbeat.TotalSeconds:F1} 秒" +
+                                             $"（若持续到 {GraceMaxHeartbeatGapSeconds:F0} 秒将按真卡死处理）";
+                            LogHelper.WriteLogToFile(warnMsg, LogHelper.LogType.Warning);
+                            WriteCrashLog(warnMsg, CrashLogKind.Hang);
+                        }
+                        return;
+                    }
+                    if (grace == GraceAction.GiveUp)
+                    {
+                        // 落到底：窗口说「最多 90 秒」，结果 75 秒还没回过心跳。
+                        // 这时候保护窗口已经失去意义，按真卡死处理。
+                        string giveUpMsg = $"长阻塞保护超时：心跳已中断 {sinceHeartbeat.TotalSeconds:F1} 秒，" +
+                                           $"超过保护上限 {GraceMaxHeartbeatGapSeconds:F0} 秒，按主线程卡死处理。";
+                        LogHelper.WriteLogToFile(giveUpMsg, LogHelper.LogType.Error);
+                        WriteCrashLog(giveUpMsg, CrashLogKind.Hang);
+                        _graceWarned = false;
+                        SyncCrashActionFromSettings();
+                        if (CrashAction == CrashActionType.SilentRestart)
+                        {
+                            TryRestartWithBreaker(giveUpMsg);
+                        }
+                        return;
+                    }
+                    // grace == None：继续走下面的正常判断
 
                     if (sinceHeartbeat.TotalSeconds > 10)
                     {

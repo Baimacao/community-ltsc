@@ -2584,20 +2584,81 @@ namespace Ink_Canvas
         /// <summary>
         /// 初始化全局快捷键管理器
         /// </summary>
+        /// <summary>
+        /// 初始化全局快捷键管理器。
+        ///
+        /// LTSC（2026-12-06）：改成「先报心跳、再注册、注册完再报心跳」，
+        /// 并且把过程耗时记下来。
+        ///
+        /// 为什么：NHotkey 第一次访问 HotkeyManager.Current 会触发静态构造，
+        /// 内部 CreateWindowEx 建一个隐藏的 message-only 窗口。
+        /// 这个调用**会阻塞**，而它阻塞多久取决于系统当时在干什么 ——
+        /// 实测过一次卡 50 秒以上（当时有个全盘扫描在跑，msert 占 1GB 内存）。
+        ///
+        /// 卡住的直接后果不是「功能没了」，而是**心跳断了**：
+        /// 心跳是 UI 线程上的 DispatcherTimer，UI 线程被这里堵住 → 心跳不跳 →
+        /// 20 秒后看门狗判定「主线程卡死」→ 强制重启。用户看到的是
+        /// 「软件打开后卡一下又自己重启」，日志里只有「检测到主线程卡死」，
+        /// 完全看不出是热键注册干的。
+        ///
+        /// 现在两件事分开做：
+        ///   1. 注册前显式报一次心跳，把「上一次心跳」压到现在，给这段留足预算；
+        ///   2. 记录耗时，超过阈值就写日志 —— 下次再被误判，日志里能直接看到
+        ///      「热键注册耗时 N 秒」，而不是只看到一句「主线程卡死」。
+        ///
+        /// 没有把它整个挪到后台线程：NHotkey 要求在同一线程创建窗口并泵消息，
+        /// 挪走会引入更麻烦的跨线程问题。代价是这里仍然会阻塞，
+        /// 但现在**阻塞多久有记录**，且不会再把正常启动误判成崩溃。
+        /// </summary>
         private void InitializeGlobalHotkeyManager()
         {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             try
             {
+                // 开一个保护窗口：NHotkey 注册期间 UI 线程会被阻塞，
+                // 时长不可控（杀软扫盘时实测 50 秒以上）。窗口内看门狗不判卡死，
+                // 否则正常启动会被误杀成「主线程卡死 → 强制重启」。
+                // 120 秒上限写在 App.MaxBlockingGraceSeconds，过期自动失效。
+                App.BeginBlockingGrace(90000, "全局快捷键注册");
+                App.ReportHeartbeatFromUiThread();
+
                 _globalHotkeyManager = new GlobalHotkeyManager(this);
                 // 启动时加载快捷键，但默认为鼠标模式，禁用快捷键以放行键盘操作
                 _globalHotkeyManager.EnableHotkeyRegistration();
                 // 启动时默认为鼠标模式，禁用快捷键
                 _globalHotkeyManager.UpdateHotkeyStateForToolMode(true);
-                LogHelper.WriteLogToFile("全局快捷键管理器已初始化，启动时默认为鼠标模式并禁用快捷键", LogHelper.LogType.Event);
+
+                sw.Stop();
+                var elapsed = sw.ElapsedMilliseconds;
+
+                // 超过 3 秒就该记一笔。这个数字不正常 —— 正常注册几十毫秒就完了，
+                // 秒级说明是系统侧在拦（杀软扫盘、磁盘忙、窗口类注册被占用）。
+                if (elapsed > 3000)
+                {
+                    LogHelper.WriteLogToFile(
+                        $"全局快捷键注册耗时 {elapsed}ms（异常慢，通常是杀毒软件扫描或磁盘繁忙导致；" +
+                        $"期间 UI 线程被阻塞，心跳会短暂中断）",
+                        LogHelper.LogType.Warning);
+                }
+                else
+                {
+                    LogHelper.WriteLogToFile(
+                        $"全局快捷键管理器已初始化，耗时 {elapsed}ms，启动时默认为鼠标模式并禁用快捷键",
+                        LogHelper.LogType.Event);
+                }
             }
             catch (Exception ex)
             {
-                LogHelper.WriteLogToFile($"初始化全局快捷键管理器时出错: {ex.Message}", LogHelper.LogType.Error);
+                sw.Stop();
+                LogHelper.WriteLogToFile(
+                    $"初始化全局快捷键管理器时出错（耗时 {sw.ElapsedMilliseconds}ms）: {ex.Message}",
+                    LogHelper.LogType.Error);
+            }
+            finally
+            {
+                // 结束保护窗口，并把心跳拉到当前时刻 ——
+                // 这一段阻塞无论花了多久，都不该算到「主线程无响应」头上。
+                App.EndBlockingGrace("全局快捷键注册");
             }
         }
 

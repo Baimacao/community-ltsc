@@ -4101,6 +4101,80 @@ namespace Ink_Canvas.Helpers
             }
             catch (Exception ex) { R("FUSE", false, Trim(ex.Message)); }
 
+            // --- 19. 长阻塞保护的三档判定（2026-12-06）---
+            //
+            // 背景：NHotkey 注册会阻塞 UI 线程，杀软扫盘时实测卡过 50 秒，
+            // 心跳断 → 看门狗判「主线程卡死」→ 把正常启动杀掉。
+            // 修法是给这段开一个保护窗口，但窗口**不能是万能豁免**，
+            // 否则真死锁也被一起放过，比原来更糟。
+            //
+            // 这条直接验 EvaluateGrace 的判定表，不开窗口、不跑真阻塞：
+            // 喂不同的 sinceHeartbeat，看返回哪一档。
+            // 反向对照：把 GraceMaxHeartbeatGapSeconds 改小，GiveUp 那条必红。
+            try
+            {
+                var appType = typeof(App);
+                var evalMethod = appType.GetMethod("EvaluateGrace",
+                    BindingFlags.NonPublic | BindingFlags.Static);
+                var enumType = appType.GetNestedType("GraceAction",
+                    BindingFlags.NonPublic);
+
+                if (evalMethod == null || enumType == null)
+                {
+                    R("GRACE-1 三档判定入口存在", false,
+                        "evalMethod=" + (evalMethod == null ? "null" : "ok") +
+                        " enumType=" + (enumType == null ? "null" : "ok"));
+                }
+                else
+                {
+                    R("GRACE-1 三档判定入口存在", true, "GraceAction 有 " +
+                        string.Join(",", Enum.GetNames(enumType)));
+
+                    // 没开窗口时必须返回 None（不能凭空豁免）
+                    var noneResult = evalMethod.Invoke(null, new object[] { TimeSpan.FromSeconds(50) });
+                    R("GRACE-2 未开窗口时不豁免", noneResult?.ToString() == "None",
+                        "返回=" + noneResult);
+
+                    // 开一个 30 秒窗口，心跳断 3 秒 → Ok
+                    var graceField = appType.GetField("_blockingGraceUntilTicks",
+                        BindingFlags.NonPublic | BindingFlags.Static);
+                    Func<int, object> evalWith = (gapSec) =>
+                    {
+                        // 手动把窗口设成「未来 30 秒」
+                        graceField.SetValue(null, Environment.TickCount64 + 30000);
+                        var res = evalMethod.Invoke(null, new object[] { TimeSpan.FromSeconds(gapSec) });
+                        graceField.SetValue(null, 0L);   // 复位
+                        return res;
+                    };
+
+                    var okResult = evalWith(3);
+                    R("GRACE-3 窗口内心跳正常 → Ok", okResult?.ToString() == "Ok",
+                        "gap=3s 返回=" + okResult);
+
+                    // 窗口内心跳断 40 秒 → Warn（超过 10 秒但不到 75 秒）
+                    var warnResult = evalWith(40);
+                    R("GRACE-4 窗口内心跳断 40s → Warn", warnResult?.ToString() == "Warn",
+                        "gap=40s 返回=" + warnResult);
+
+                    // 窗口内心跳断 80 秒 → GiveUp（超过 75 秒硬上限）
+                    // 这是最关键的一条：证明保护窗口不是万能豁免
+                    var giveUpResult = evalWith(80);
+                    R("GRACE-5 窗口内心跳断 80s → GiveUp（不再豁免）",
+                        giveUpResult?.ToString() == "GiveUp",
+                        "gap=80s 返回=" + giveUpResult +
+                        (giveUpResult?.ToString() != "GiveUp"
+                            ? " !! 保护窗口把真卡死也吞了，这比不修更糟" : ""));
+
+                    // 窗口过期后，即使 gap 很小也必须 None（不能残留豁免）
+                    graceField.SetValue(null, Environment.TickCount64 - 1000);  // 已过期
+                    var expiredResult = evalMethod.Invoke(null, new object[] { TimeSpan.FromSeconds(3) });
+                    graceField.SetValue(null, 0L);
+                    R("GRACE-6 窗口过期后立即恢复正常判定", expiredResult?.ToString() == "None",
+                        "返回=" + expiredResult);
+                }
+            }
+            catch (Exception ex) { R("GRACE", false, Trim(ex.Message)); }
+
             Log("=== 冒烟自测结束: PASS=" + pass + " FAIL=" + fail + " ===");
         }
         /// <summary>
